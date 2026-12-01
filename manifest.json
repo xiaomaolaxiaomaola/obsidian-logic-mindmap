@@ -1,0 +1,10 @@
+{
+  "id": "obsidian-logic-mindmap",
+  "name": "Logic & LaTeX MindMap Pro",
+  "version": "2.0.1",
+  "minAppVersion": "1.0.0",
+  "description": "Minimalist icon-driven Logic & LaTeX MindMap with .lmm files, Mindmap Universe mother space, 4-part global/local definition & notes sync, polymorphic anchors, solid arrows with Cause/Effect highlights, and linked Problem Sets.",
+  "author": "xiaomaolaxiaomaola",
+  "authorUrl": "https://github.com/xiaomaolaxiaomaola/obsidian-logic-mindmap",
+  "isDesktopOnly": false
+}

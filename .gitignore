@@ -1,0 +1,9 @@
+# Personal Obsidian plugin data & local test files (NEVER commit)
+data.json
+Real_Analysis.lmm
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.log
+node_modules/
