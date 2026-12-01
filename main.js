@@ -3330,6 +3330,7 @@ class LogicMindMapView extends TextFileView {
     this._problemPreviewTimers = new Map();
     this._problemCardObserver = null;
     this._problemEditorResizeObserver = null;
+    this._problemCardHeightCache = new Map();
     this.batchImportOpen = false;
     this.batchImportBank = '';
     this.batchImportExpr = '';
@@ -5072,7 +5073,9 @@ class LogicMindMapView extends TextFileView {
               } else {
                 this.expandedProblemIds.add(this.selectedProblemId);
               }
-              this.renderProblemsPane();
+              if (!this.rerenderProblemCardInPlace(this.selectedProblemId, { preserveAnchor: true, ensureVisible: true })) {
+                this.renderProblemsPane();
+              }
             }
             return;
           }
@@ -5689,6 +5692,7 @@ class LogicMindMapView extends TextFileView {
       });
       return;
     }
+    const prevEditingId = this.editingProblemId && this.editingProblemId !== prob.id ? this.editingProblemId : null;
     this.editingProblemId = prob.id;
     this.selectedProblemId = prob.id;
     this.focusedProblemId = prob.id;
@@ -5701,6 +5705,22 @@ class LogicMindMapView extends TextFileView {
     if (this.plugin && this.plugin.texBankIndex) {
       this.plugin.texBankIndex.refresh(false).catch(() => {});
     }
+
+    if (this.problemsPaneOpen && this.problemsPaneEl) {
+      if (prevEditingId) {
+        this.expandedProblemIds.delete(prevEditingId);
+        this.rerenderProblemCardInPlace(prevEditingId, { preserveAnchor: false, ensureVisible: false });
+      }
+      const patched = this.rerenderProblemCardInPlace(prob.id, {
+        preserveAnchor: true,
+        focusRole,
+        ensureVisible: true
+      });
+      if (patched) {
+        this.pendingProblemFocusRole = null;
+        return;
+      }
+    }
     this.renderAll();
   }
 
@@ -5708,10 +5728,15 @@ class LogicMindMapView extends TextFileView {
     if (!this.editingProblemId) return;
     const probId = this.editingProblemId;
     const prob = (this.doc.problems || []).find((p) => p.id === probId);
+    const wasUniverseDraft = Boolean(prob && this.isUniverseView && prob._isNewDraft);
     this.editingProblemId = null;
     this.pendingProblemFocusRole = null;
     this.problemShowTexSearchIds.delete(probId);
     this.expandedProblemIds.delete(probId);
+    if (this._problemEditorResizeObserver) {
+      this._problemEditorResizeObserver.disconnect();
+      this._problemEditorResizeObserver = null;
+    }
 
     if (prob) {
       const autoTags = new Set(prob.tags || []);
@@ -5719,7 +5744,7 @@ class LogicMindMapView extends TextFileView {
       extractUsedAnchorKeys(prob.solution).forEach((t) => autoTags.add(t));
       prob.tags = Array.from(autoTags);
 
-      if (this.isUniverseView && prob._isNewDraft) {
+      if (wasUniverseDraft) {
         const targetPath = prob._universeTargetPath || this.getDefaultUniverseTargetLmmPath(this.problemsFilterNodeId);
         delete prob._isNewDraft;
         delete prob._universeTargetPath;
@@ -5751,7 +5776,22 @@ class LogicMindMapView extends TextFileView {
       document.activeElement.blur();
     }
     if (rerender) {
-      this.renderAll();
+      if (wasUniverseDraft) {
+        this.renderAll();
+      } else {
+        this.refreshNodeUnreviewedBadgesInPlace();
+        if (this.problemLinkageActive) {
+          const visIds = this.computeVisibleNodeSet();
+          this.renderNodes(visIds);
+          this.computeTransientPushOffsets(visIds);
+          this.renderSubgroups(visIds);
+          this.renderSolidArrows(visIds);
+        }
+        const stillVisible = this.getVisibleProblemsList().some((p) => p.id === probId);
+        if (!stillVisible || !this.rerenderProblemCardInPlace(probId, { preserveAnchor: true, ensureVisible: true })) {
+          this.renderProblemsPane();
+        }
+      }
       if (this.problemsFilterNodeId) {
         this.pulseNodeProblemBadge(this.problemsFilterNodeId);
       }
@@ -5760,15 +5800,19 @@ class LogicMindMapView extends TextFileView {
 
   async jumpToNextProblemEdit() {
     if (!this.editingProblemId) return;
+    const prevId = this.editingProblemId;
     const visBefore = this.getVisibleProblemsList();
-    const curIdx = visBefore.findIndex((p) => p.id === this.editingProblemId);
+    const curIdx = visBefore.findIndex((p) => p.id === prevId);
     await this.finishEditingProblem({ staySelected: true, rerender: false });
     const visAfter = this.getVisibleProblemsList();
     const nextProb = curIdx >= 0 && curIdx + 1 < visAfter.length ? visAfter[curIdx + 1] : null;
     if (nextProb) {
+      this.rerenderProblemCardInPlace(prevId, { preserveAnchor: false, ensureVisible: false });
       this.enterProblemEditMode(nextProb.id, 'question');
     } else {
-      this.renderAll();
+      if (!this.rerenderProblemCardInPlace(prevId, { preserveAnchor: true, ensureVisible: true })) {
+        this.renderProblemsPane();
+      }
       new Notice('Already at the last problem.');
     }
   }
@@ -10690,6 +10734,120 @@ class LogicMindMapView extends TextFileView {
   }
 
   /**
+   * O(1) In-Place Problem Card Patcher:
+   * Replaces ONLY the target `.lmm-accordion-card` inside `.lmm-panel-list` without tearing down
+   * the other 100+ cards or resetting IntersectionObserver / MathJax, and pins the card's exact
+   * viewport Y position so expanding, collapsing, entering/exiting edit, or toggling preview never jumps.
+   */
+  rerenderProblemCardInPlace(probId, { preserveAnchor = true, focusRole = null, ensureVisible = true } = {}) {
+    if (!probId || !this.problemsPaneOpen || !this.problemsPaneEl) return false;
+    const listEl = this.problemsPaneEl.querySelector('.lmm-panel-list');
+    if (!listEl) return false;
+    const escId = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(probId) : String(probId).replace(/"/g, '\\"');
+    const oldCard = listEl.querySelector(`.lmm-accordion-card[data-problem-id="${escId}"]`);
+    if (!oldCard) return false;
+    const prob = (this.doc.problems || []).find((p) => p.id === probId);
+    if (!prob) return false;
+
+    const listRectBefore = listEl.getBoundingClientRect();
+    const cardRectBefore = oldCard.getBoundingClientRect();
+    const beforeRelTop = cardRectBefore.top - listRectBefore.top;
+    const wasVisibleInList =
+      cardRectBefore.bottom > listRectBefore.top + 2 && cardRectBefore.top < listRectBefore.bottom - 2;
+
+    const wasEditingOld = oldCard.classList.contains('is-editing-problem');
+    const willBeEditing = this.editingProblemId === prob.id && (this.canEditDirectly() || Boolean(prob._isNewDraft));
+    if (wasEditingOld && !willBeEditing && this._problemEditorResizeObserver) {
+      this._problemEditorResizeObserver.disconnect();
+      this._problemEditorResizeObserver = null;
+    }
+
+    const newCard = this.buildProblemCardDOM(prob, false, null, null);
+    oldCard.replaceWith(newCard);
+
+    // Synchronously size auto-height textareas BEFORE anchoring/focusing so no 1-frame rAF jump occurs
+    newCard.querySelectorAll('textarea').forEach((ta) => {
+      if (typeof ta._lmmAutoResize === 'function') ta._lmmAutoResize(true);
+    });
+
+    if (
+      !willBeEditing &&
+      !this.expandedProblemIds.has(prob.id) &&
+      this._problemCardHeightCache &&
+      newCard.offsetHeight > 0
+    ) {
+      this._problemCardHeightCache.set(prob.id, newCard.offsetHeight);
+    }
+
+    listEl.querySelectorAll('.lmm-accordion-card[data-problem-id]').forEach((el) => {
+      el.classList.toggle('is-selected-problem', el.getAttribute('data-problem-id') === this.selectedProblemId);
+    });
+
+    if (preserveAnchor && wasVisibleInList) {
+      const listRectAfter = listEl.getBoundingClientRect();
+      const cardRectAfter = newCard.getBoundingClientRect();
+      const drift = cardRectAfter.top - listRectAfter.top - beforeRelTop;
+      if (Math.abs(drift) > 0.5) {
+        listEl.scrollTop += drift;
+      }
+    }
+
+    this.focusAndRevealProblemCard(listEl, newCard, focusRole, ensureVisible);
+    return true;
+  }
+
+  focusAndRevealProblemCard(listEl, cardEl, focusRole = null, ensureVisible = true) {
+    if (!listEl || !cardEl) return;
+    const nudgeListToKeepCardReadable = () => {
+      if (!ensureVisible || !listEl.isConnected || !cardEl.isConnected) return;
+      const lr = listEl.getBoundingClientRect();
+      const cr = cardEl.getBoundingClientRect();
+      if (lr.height <= 0) return;
+      // If card top is above the visible viewport top, scroll up just enough to show its header
+      if (cr.top < lr.top + 4) {
+        listEl.scrollTop += Math.round(cr.top - lr.top - 8);
+        return;
+      }
+      // If card top is below the visible viewport bottom, bring it into view cleanly
+      if (cr.top > lr.bottom - 48) {
+        listEl.scrollTop += Math.round(cr.top - lr.top - Math.min(80, lr.height * 0.15));
+        return;
+      }
+      // When entering edit / expanding, if the focused input is clipped below bottom, scroll down minimally
+      // without ever pushing the card's top header off the top edge
+      if (focusRole) {
+        const focusTarget =
+          cardEl.querySelector(`[data-pe-role="${focusRole}"]`) ||
+          cardEl.querySelector('[data-pe-role="question"]');
+        if (focusTarget) {
+          const fr = focusTarget.getBoundingClientRect();
+          if (fr.bottom > lr.bottom - 12) {
+            const maxDown = Math.max(0, cr.top - (lr.top + 8));
+            const wantDown = fr.bottom - (lr.bottom - 16);
+            const delta = Math.min(maxDown, wantDown);
+            if (delta > 1) listEl.scrollTop += Math.round(delta);
+          }
+        }
+      }
+    };
+
+    nudgeListToKeepCardReadable();
+
+    if (focusRole) {
+      const focusEl =
+        cardEl.querySelector(`[data-pe-role="${focusRole}"]`) ||
+        cardEl.querySelector('[data-pe-role="question"]');
+      if (focusEl) {
+        try {
+          focusEl.focus({ preventScroll: true });
+        } catch (e) {
+          focusEl.focus();
+        }
+      }
+    }
+  }
+
+  /**
    * 8. Render Collapsible Problem Set Panel & Secondary Cascade Problem Pane
    */
   renderProblemsPane() {
@@ -10713,8 +10871,50 @@ class LogicMindMapView extends TextFileView {
     } else {
       this.problemsPaneEl.style.width = '';
     }
+    if (!this._problemCardHeightCache) this._problemCardHeightCache = new Map();
     const prevListEl = this.problemsPaneEl.querySelector('.lmm-panel-list');
     const prevScrollTop = prevListEl ? prevListEl.scrollTop : 0;
+
+    // Capture rendered browse heights AND an exact visible anchor card (ID + visual offset from viewport top)
+    // so full re-renders restore the exact reading position even on 100+ lazy-loaded problem lists
+    let anchorProblemId = null;
+    let anchorRelTop = 0;
+    if (prevListEl) {
+      const prevListRect = prevListEl.getBoundingClientRect();
+      const prevCards = prevListEl.querySelectorAll('.lmm-accordion-card[data-problem-id]');
+      let firstVisibleId = null;
+      let firstVisibleRelTop = 0;
+      const preferredId = this.editingProblemId || this.selectedProblemId;
+      prevCards.forEach((cardEl) => {
+        const pid = cardEl.getAttribute('data-problem-id');
+        if (!pid) return;
+        if (
+          cardEl.dataset.lmmLazyPending !== '1' &&
+          !cardEl.classList.contains('is-editing-problem') &&
+          !this.expandedProblemIds.has(pid) &&
+          cardEl.offsetHeight > 0
+        ) {
+          this._problemCardHeightCache.set(pid, cardEl.offsetHeight);
+        }
+        const r = cardEl.getBoundingClientRect();
+        const isVis = r.bottom > prevListRect.top + 8 && r.top < prevListRect.bottom - 8;
+        if (isVis) {
+          if (firstVisibleId === null) {
+            firstVisibleId = pid;
+            firstVisibleRelTop = r.top - prevListRect.top;
+          }
+          if (pid === preferredId) {
+            anchorProblemId = pid;
+            anchorRelTop = r.top - prevListRect.top;
+          }
+        }
+      });
+      if (!anchorProblemId && firstVisibleId) {
+        anchorProblemId = firstVisibleId;
+        anchorRelTop = firstVisibleRelTop;
+      }
+    }
+
     if (this._problemCardObserver) {
       this._problemCardObserver.disconnect();
       this._problemCardObserver = null;
@@ -10851,6 +11051,18 @@ class LogicMindMapView extends TextFileView {
     this.problemsPaneEl.appendChild(listEl);
 
     const lazyRenderTasks = [];
+    // Render the anchor card + its immediate neighbors eagerly so restored viewport has zero height collapse
+    const eagerIds = new Set();
+    const eagerCenterId = this.editingProblemId || anchorProblemId || this.selectedProblemId;
+    if (eagerCenterId) {
+      const centerIdx = visibleProblems.findIndex((p) => p.id === eagerCenterId);
+      if (centerIdx >= 0) {
+        for (let k = Math.max(0, centerIdx - 5); k <= Math.min(visibleProblems.length - 1, centerIdx + 6); k++) {
+          eagerIds.add(visibleProblems[k].id);
+        }
+      }
+    }
+
     if (visibleProblems.length === 0) {
       const emptyEl = document.createElement('div');
       emptyEl.className = 'lmm-qp-muted';
@@ -10861,12 +11073,25 @@ class LogicMindMapView extends TextFileView {
       listEl.appendChild(emptyEl);
     } else {
       visibleProblems.forEach((prob) => {
-        const card = this.buildProblemCardDOM(prob, false, lazyRenderTasks);
+        const card = this.buildProblemCardDOM(prob, false, lazyRenderTasks, eagerIds);
         listEl.appendChild(card);
       });
     }
 
-    if (!this.pendingProblemFocusRole && prevScrollTop > 0) {
+    // Restore exact visual position by anchor card (never reset to 0 even when focusing an edit field!)
+    const escIdFn = (id) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/"/g, '\\"'));
+    let restoredByAnchor = false;
+    if (anchorProblemId) {
+      const anchorCard = listEl.querySelector(`.lmm-accordion-card[data-problem-id="${escIdFn(anchorProblemId)}"]`);
+      if (anchorCard) {
+        const listRect = listEl.getBoundingClientRect();
+        const cardRect = anchorCard.getBoundingClientRect();
+        const cardTopInList = cardRect.top - listRect.top + listEl.scrollTop;
+        listEl.scrollTop = Math.max(0, Math.round(cardTopInList - anchorRelTop));
+        restoredByAnchor = true;
+      }
+    }
+    if (!restoredByAnchor && prevScrollTop > 0) {
       listEl.scrollTop = prevScrollTop;
     }
 
@@ -10877,12 +11102,30 @@ class LogicMindMapView extends TextFileView {
         const taskByCard = new Map(lazyRenderTasks.map((t) => [t.el, t]));
         this._problemCardObserver = new IntersectionObserver(
           (entries, obs) => {
+            const listRect = listEl.getBoundingClientRect();
             entries.forEach((entry) => {
               if (!entry.isIntersecting) return;
               const task = taskByCard.get(entry.target);
               if (task && !task.done) {
                 task.done = true;
+                const cardEl = task.el;
+                const beforeRect = cardEl.getBoundingClientRect();
+                const beforeH = cardEl.offsetHeight;
+                const isAboveViewport = beforeRect.bottom <= listRect.top + 4;
                 task.render();
+                if (cardEl.dataset) delete cardEl.dataset.lmmLazyPending;
+                const afterH = cardEl.offsetHeight;
+                if (
+                  afterH > 0 &&
+                  this._problemCardHeightCache &&
+                  !cardEl.classList.contains('is-editing-problem') &&
+                  !this.expandedProblemIds.has(task.probId)
+                ) {
+                  this._problemCardHeightCache.set(task.probId, afterH);
+                }
+                if (isAboveViewport && afterH !== beforeH) {
+                  listEl.scrollTop += afterH - beforeH;
+                }
               }
               obs.unobserve(entry.target);
             });
@@ -10899,24 +11142,20 @@ class LogicMindMapView extends TextFileView {
       const role = this.pendingProblemFocusRole;
       this.pendingProblemFocusRole = null;
       const editCard = this.problemsPaneEl.querySelector(
-        `.lmm-accordion-card[data-problem-id="${CSS.escape(this.editingProblemId)}"]`
+        `.lmm-accordion-card[data-problem-id="${escIdFn(this.editingProblemId)}"]`
       );
       if (editCard) {
-        const focusEl =
-          editCard.querySelector(`[data-pe-role="${role}"]`) ||
-          editCard.querySelector('[data-pe-role="question"]');
-        if (focusEl) {
-          setTimeout(() => {
-            try {
-              focusEl.focus({ preventScroll: true });
-            } catch (e) {
-              focusEl.focus();
-            }
-            if (typeof editCard.scrollIntoView === 'function') {
-              editCard.scrollIntoView({ block: role === 'search' ? 'start' : 'nearest' });
-            }
-          }, 0);
+        editCard.querySelectorAll('textarea').forEach((ta) => {
+          if (typeof ta._lmmAutoResize === 'function') ta._lmmAutoResize(true);
+        });
+        if (role === 'search') {
+          const listRect = listEl.getBoundingClientRect();
+          const cardRect = editCard.getBoundingClientRect();
+          if (cardRect.top < listRect.top + 4 || cardRect.bottom > listRect.bottom - 12) {
+            listEl.scrollTop += Math.round(cardRect.top - listRect.top - 8);
+          }
         }
+        this.focusAndRevealProblemCard(listEl, editCard, role, true);
       }
     }
   }
@@ -11221,7 +11460,7 @@ class LogicMindMapView extends TextFileView {
     this.secondaryProblemPaneEl.appendChild(listEl);
   }
 
-  buildProblemCardDOM(prob, forceExpanded = false, lazyRenderTasks = null) {
+  buildProblemCardDOM(prob, forceExpanded = false, lazyRenderTasks = null, eagerIds = null) {
     const isEditing = this.editingProblemId === prob.id && (this.canEditDirectly() || Boolean(prob._isNewDraft));
     const isExpanded = forceExpanded || isEditing || this.expandedProblemIds.has(prob.id);
     const isSelected = !forceExpanded && this.selectedProblemId === prob.id;
@@ -11274,8 +11513,11 @@ class LogicMindMapView extends TextFileView {
               this.plugin.texBankIndex.refresh(false).catch(() => {});
             }
           }
-          this.pendingProblemFocusRole = this.problemShowTexSearchIds.has(prob.id) ? 'search' : 'question';
-          this.renderProblemsPane();
+          const nextRole = this.problemShowTexSearchIds.has(prob.id) ? 'search' : 'question';
+          if (!this.rerenderProblemCardInPlace(prob.id, { preserveAnchor: true, focusRole: nextRole, ensureVisible: true })) {
+            this.pendingProblemFocusRole = nextRole;
+            this.renderProblemsPane();
+          }
         },
         this.problemShowTexSearchIds.has(prob.id) ? 'is-active' : ''
       );
@@ -11366,7 +11608,9 @@ class LogicMindMapView extends TextFileView {
       this.problemsListKeyboardActive = true;
       if (this.expandedProblemIds.has(prob.id)) this.expandedProblemIds.delete(prob.id);
       else this.expandedProblemIds.add(prob.id);
-      this.renderProblemsPane();
+      if (!this.rerenderProblemCardInPlace(prob.id, { preserveAnchor: true, ensureVisible: true })) {
+        this.renderProblemsPane();
+      }
     });
     card.appendChild(head);
 
@@ -11670,8 +11914,10 @@ class LogicMindMapView extends TextFileView {
         this.problemPreviewVisible ? 'Hide live preview' : 'Show live preview',
         () => {
           this.problemPreviewVisible = !this.problemPreviewVisible;
-          this.pendingProblemFocusRole = 'question';
-          this.renderProblemsPane();
+          if (!this.rerenderProblemCardInPlace(prob.id, { preserveAnchor: true, focusRole: 'question', ensureVisible: true })) {
+            this.pendingProblemFocusRole = 'question';
+            this.renderProblemsPane();
+          }
         },
         this.problemPreviewVisible ? 'is-active' : ''
       );
@@ -12118,12 +12364,18 @@ class LogicMindMapView extends TextFileView {
               field: 'question'
             });
           };
-          if (!lazyRenderTasks || forceExpanded || isSelected || isExpanded) {
+          if (!lazyRenderTasks || forceExpanded || isSelected || isExpanded || (eagerIds && eagerIds.has(prob.id))) {
             renderQ();
           } else {
-            qRendered.style.minHeight = '20px';
+            card.dataset.lmmLazyPending = '1';
+            const cachedH = this._problemCardHeightCache && this._problemCardHeightCache.get(prob.id);
+            const estCardH = cachedH
+              ? cachedH
+              : Math.max(76, Math.min(260, 56 + Math.ceil(String(prob.question || '').length / 65) * 20));
+            qRendered.style.minHeight = `${Math.max(24, estCardH - 42)}px`;
             lazyRenderTasks.push({
               el: card,
+              probId: prob.id,
               done: false,
               render: () => {
                 qRendered.style.minHeight = '';

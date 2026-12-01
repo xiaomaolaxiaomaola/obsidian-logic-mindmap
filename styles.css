@@ -1465,6 +1465,7 @@
 .lmm-panel-list {
   flex: 1;
   overflow-y: auto;
+  overflow-anchor: auto;
   padding: 8px 10px 24px 10px;
   display: flex;
   flex-direction: column;
