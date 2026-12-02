@@ -14919,13 +14919,11 @@ class LogicMindMapPlugin extends Plugin {
     const fetchText = async (url, headers = {}) => {
       if (typeof requestUrl === 'function') {
         const res = await requestUrl({ url, headers, throw: false });
-        return { status: res.status, text: res.text, json: res.json };
+        return { status: res.status, text: res.text };
       }
       const res = await fetch(url, { headers });
       const text = await res.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch (e) {}
-      return { status: res.status, text, json };
+      return { status: res.status, text };
     };
 
     const res = await fetchText(apiUrl, {
@@ -14938,7 +14936,7 @@ class LogicMindMapPlugin extends Plugin {
     if (res.status !== 200) {
       throw new Error(`GitHub API error (HTTP ${res.status})`);
     }
-    const data = res.json || JSON.parse(res.text || '{}');
+    const data = JSON.parse(res.text || '{}');
     const tag = String(data.tag_name || '').trim();
     if (!tag) throw new Error('Release tag missing');
     const version = tag.replace(/^v/i, '');
