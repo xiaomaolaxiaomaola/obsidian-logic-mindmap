@@ -16061,7 +16061,21 @@ class LogicMindMapPlugin extends Plugin {
     }
     this._checkingPluginUpdate = true;
     try {
-      const currentVersion = (this.manifest && this.manifest.version) || '0.0.0';
+      const pluginId = (this.manifest && this.manifest.id) || 'obsidian-logic-mindmap';
+      let currentVersion = (this.manifest && this.manifest.version) || '0.0.0';
+      if (this.app && this.app.vault && this.app.vault.adapter && typeof this.app.vault.adapter.read === 'function') {
+        try {
+          const pluginDir = `${this.app.vault.configDir}/plugins/${pluginId}`;
+          const diskManifestRaw = await this.app.vault.adapter.read(`${pluginDir}/manifest.json`);
+          const diskManifest = JSON.parse(diskManifestRaw || '{}');
+          if (diskManifest && typeof diskManifest.version === 'string' && diskManifest.version.trim()) {
+            currentVersion = diskManifest.version.trim();
+            if (this.manifest && compareSemverVersions(currentVersion, this.manifest.version || '0.0.0') > 0) {
+              this.manifest.version = currentVersion;
+            }
+          }
+        } catch (_) {}
+      }
       const release = await this.fetchLatestGithubRelease();
       if (release.notFound) {
         if (!silent) new Notice(`No GitHub release found in ${release.repo}`);
@@ -16164,9 +16178,23 @@ class LogicMindMapPlugin extends Plugin {
       await this.app.vault.adapter.write(`${pluginDir}/main.js`, mainRes.text);
       await this.app.vault.adapter.write(`${pluginDir}/styles.css`, cssRes.text);
 
+      const pluginsApi = this.app && this.app.plugins;
+      const syncInMemoryManifest = () => {
+        if (this.manifest) {
+          Object.assign(this.manifest, parsedManifest);
+        }
+        if (pluginsApi && pluginsApi.manifests && pluginsApi.manifests[pluginId]) {
+          const existingDir = pluginsApi.manifests[pluginId].dir;
+          Object.assign(pluginsApi.manifests[pluginId], parsedManifest);
+          if (existingDir && !pluginsApi.manifests[pluginId].dir) {
+            pluginsApi.manifests[pluginId].dir = existingDir;
+          }
+        }
+      };
+      syncInMemoryManifest();
+
       progressNotice.hide();
 
-      const pluginsApi = this.app && this.app.plugins;
       if (
         pluginsApi &&
         typeof pluginsApi.disablePlugin === 'function' &&
@@ -16176,6 +16204,12 @@ class LogicMindMapPlugin extends Plugin {
         setTimeout(async () => {
           try {
             await pluginsApi.disablePlugin(pluginId);
+            if (typeof pluginsApi.loadManifests === 'function') {
+              try {
+                await pluginsApi.loadManifests();
+              } catch (_) {}
+            }
+            syncInMemoryManifest();
             await pluginsApi.enablePlugin(pluginId);
             new Notice(`Logic & LaTeX MindMap Pro v${release.version} is now active.`, 4000);
           } catch (e) {
