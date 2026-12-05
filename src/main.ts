@@ -691,6 +691,36 @@ function compileLatexMathToHTML(tex) {
   return out;
 }
 
+let _lmmMathFlushScheduled = false;
+
+function flushRenderMathNow() {
+  _lmmMathFlushScheduled = false;
+  if (typeof finishRenderMath === 'function') {
+    try {
+      finishRenderMath();
+    } catch (e) {}
+  }
+}
+
+function scheduleFinishRenderMath() {
+  if (_lmmMathFlushScheduled) return;
+  _lmmMathFlushScheduled = true;
+  const run = () => {
+    if (!_lmmMathFlushScheduled) return;
+    _lmmMathFlushScheduled = false;
+    if (typeof finishRenderMath === 'function') {
+      try {
+        finishRenderMath();
+      } catch (e) {}
+    }
+  };
+  if (typeof queueMicrotask === 'function') {
+    queueMicrotask(run);
+  } else {
+    Promise.resolve().then(run);
+  }
+}
+
 function renderLatexInto(targetEl, latexSource, isDisplay) {
   targetEl.className = (targetEl.className + ' ' + (isDisplay ? 'lmm-math-display' : 'lmm-math-inline')).trim();
   try {
@@ -698,7 +728,7 @@ function renderLatexInto(targetEl, latexSource, isDisplay) {
       const m = renderMath(latexSource, isDisplay);
       if (m && !m.querySelector('mjx-merror')) {
         targetEl.appendChild(m);
-        if (typeof finishRenderMath === 'function') finishRenderMath();
+        scheduleFinishRenderMath();
         return;
       }
     }
@@ -1432,11 +1462,33 @@ function resolveVaultImageFile(app, rawImgPath, sourcePath = '') {
   return null;
 }
 
-function openLatexImageLightbox(imgSrc, altText = '') {
-  document.querySelectorAll('.lmm-lightbox-backdrop').forEach((el) => el.remove());
+const _lmmActiveLightboxesByWin = new Map();
 
+function closeActiveLightboxForWindow(ownerWin, onlyForView = null) {
+  const win = ownerWin || (typeof window !== 'undefined' ? window : null);
+  if (!win) return;
+  const entry = _lmmActiveLightboxesByWin.get(win);
+  if (!entry) return;
+  if (onlyForView && entry.ownerView !== onlyForView) return;
+  _lmmActiveLightboxesByWin.delete(win);
+  try {
+    entry.close();
+  } catch (e) {}
+}
+
+function openLatexImageLightbox(imgSrc, altText = '', ownerView = null) {
+  const ownerDoc = (ownerView && ownerView.rootEl && ownerView.rootEl.ownerDocument) || document;
+  const ownerWin = ownerDoc.defaultView || window;
+  closeActiveLightboxForWindow(ownerWin);
+
+  const prevActiveEl = ownerDoc.activeElement;
   const backdrop = document.createElement('div');
-  backdrop.className = 'lmm-lightbox-backdrop';
+  backdrop.className = 'lmm-lightbox-backdrop lmm-latex-lightbox-backdrop';
+  backdrop.tabIndex = -1;
+  backdrop.style.outline = 'none';
+  backdrop.setAttribute('role', 'dialog');
+  backdrop.setAttribute('aria-modal', 'true');
+  backdrop.setAttribute('aria-label', altText || 'Figure Preview');
 
   const content = document.createElement('div');
   content.className = 'lmm-lightbox-content';
@@ -1447,6 +1499,7 @@ function openLatexImageLightbox(imgSrc, altText = '') {
   closeBtn.className = 'lmm-lightbox-close';
   closeBtn.textContent = '×';
   closeBtn.title = 'Close (Esc)';
+  closeBtn.setAttribute('aria-label', 'Close image preview');
 
   const img = document.createElement('img');
   img.className = 'lmm-lightbox-img';
@@ -1462,22 +1515,37 @@ function openLatexImageLightbox(imgSrc, altText = '') {
   }
   backdrop.appendChild(content);
 
-  const closeLightbox = () => {
-    window.removeEventListener('keydown', onKeyDown, true);
-    backdrop.remove();
-  };
+  let closed = false;
   const onKeyDown = (ev) => {
     if (ev.key === 'Escape') {
       ev.preventDefault();
       ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
       closeLightbox();
+    }
+  };
+  const closeLightbox = () => {
+    if (closed) return;
+    closed = true;
+    ownerWin.removeEventListener('keydown', onKeyDown, true);
+    const active = _lmmActiveLightboxesByWin.get(ownerWin);
+    if (active && active.close === closeLightbox) {
+      _lmmActiveLightboxesByWin.delete(ownerWin);
+    }
+    backdrop.remove();
+    if (prevActiveEl && prevActiveEl.isConnected && typeof prevActiveEl.focus === 'function') {
+      prevActiveEl.focus({ preventScroll: true });
     }
   };
 
   closeBtn.addEventListener('click', closeLightbox);
   backdrop.addEventListener('click', closeLightbox);
-  window.addEventListener('keydown', onKeyDown, true);
-  document.body.appendChild(backdrop);
+  ownerWin.addEventListener('keydown', onKeyDown, true);
+  _lmmActiveLightboxesByWin.set(ownerWin, { close: closeLightbox, ownerView });
+  ownerDoc.body.appendChild(backdrop);
+  if (typeof backdrop.focus === 'function') {
+    backdrop.focus({ preventScroll: true });
+  }
 }
 
 function renderLatexIncludeGraphics(containerEl, rawPath, viewInstance, contextInfo) {
@@ -1498,7 +1566,7 @@ function renderLatexIncludeGraphics(containerEl, rawPath, viewInstance, contextI
     img.loading = 'lazy';
     img.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      openLatexImageLightbox(img.src, basename);
+      openLatexImageLightbox(img.src, basename, viewInstance);
     });
     wrap.appendChild(img);
     containerEl.appendChild(wrap);
@@ -2031,16 +2099,22 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
   anchor.title = `Anchor: ${stripMarkup(canonicalKey)} (Click: Toggle Popup | Double-Click: Add Tag to Active Problem | Right-Click: Options)`;
 
   const instanceUid = `${contextInfo.ownerType}_${contextInfo.ownerId}_${contextInfo.field}_${canonicalKey}`;
+  anchor.setAttribute('data-popup-trigger-uid', instanceUid);
   const isOpen = viewInstance.openPopupKeys.has(instanceUid);
 
   anchor.addEventListener('click', (ev) => {
     ev.stopPropagation();
     if (viewInstance.openPopupKeys.has(instanceUid)) {
-      viewInstance.openPopupKeys.delete(instanceUid);
+      if (typeof viewInstance.closePopupUid === 'function') {
+        viewInstance.closePopupUid(instanceUid);
+      } else {
+        viewInstance.openPopupKeys.delete(instanceUid);
+        viewInstance.renderAll();
+      }
     } else {
       viewInstance.openPopupKeys.add(instanceUid);
+      viewInstance.renderAll();
     }
-    viewInstance.renderAll();
   });
 
   anchor.addEventListener('dblclick', (ev) => {
@@ -2064,6 +2138,7 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
 
     const card = document.createElement('div');
     card.className = 'lmm-popup-card';
+    card.setAttribute('data-popup-uid', instanceUid);
     card.addEventListener('click', (ev) => ev.stopPropagation());
 
     const popupEntry = viewInstance.resolveAnchorData(canonicalKey);
@@ -2085,7 +2160,13 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
     obsLink.title = `Open Obsidian Note [[${canonicalKey}]] in reference folder`;
     obsLink.addEventListener('click', async (ev) => {
       ev.stopPropagation();
-      await viewInstance.openOrSyncObsidianAnchorNote(canonicalKey, popupEntry.content, {
+      if (typeof viewInstance.flushPendingEditsDurable === 'function') {
+        await viewInstance.flushPendingEditsDurable();
+      }
+      const liveEntry = typeof viewInstance.resolveAnchorData === 'function'
+        ? viewInstance.resolveAnchorData(canonicalKey)
+        : popupEntry;
+      await viewInstance.openOrSyncObsidianAnchorNote(canonicalKey, (liveEntry && liveEntry.content) || '', {
         shouldOpenNote: true,
         isFirstCreation: false
       });
@@ -2097,8 +2178,12 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
     closeBtn.title = 'Close Popup';
     closeBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      viewInstance.openPopupKeys.delete(instanceUid);
-      viewInstance.renderAll();
+      if (typeof viewInstance.closePopupUid === 'function') {
+        viewInstance.closePopupUid(instanceUid, card);
+      } else {
+        viewInstance.openPopupKeys.delete(instanceUid);
+        viewInstance.renderAll();
+      }
     });
 
     rightControls.append(obsLink, closeBtn);
@@ -2129,6 +2214,10 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
         textarea.style.cursor = 'pointer';
         textarea.title = 'Click to enter Universe Safe Edit Mode to modify popup content';
         textarea.addEventListener('mousedown', (ev) => {
+          if (typeof viewInstance.getTopmostOpenPopupEntry === 'function') {
+            const top = viewInstance.getTopmostOpenPopupEntry();
+            if (top && top.card !== card) return;
+          }
           ev.preventDefault();
           ev.stopPropagation();
           viewInstance.guardUniverseEdit(() => {
@@ -2138,13 +2227,30 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
       } else if (viewInstance.mode === 'edit') {
         textarea.addEventListener('input', (ev) => {
           const val = ev.target.value;
-          viewInstance.updateAnchorContent(canonicalKey, val);
-          renderRichContent(body, val, viewInstance, {
-            ownerType: 'popup',
-            ownerId: canonicalKey,
-            field: 'body'
-          });
-          viewInstance.renderWikiSidebar();
+          viewInstance.updateAnchorContent(canonicalKey, val, { deferWrite: true });
+          if (typeof viewInstance.schedulePreviewRender === 'function') {
+            viewInstance.schedulePreviewRender(`popup:${instanceUid}`, body, val, {
+              ownerType: 'popup',
+              ownerId: canonicalKey,
+              field: 'body'
+            });
+          } else {
+            renderRichContent(body, val, viewInstance, {
+              ownerType: 'popup',
+              ownerId: canonicalKey,
+              field: 'body'
+            });
+          }
+          if (typeof viewInstance.scheduleWikiSidebarRefresh === 'function') {
+            viewInstance.scheduleWikiSidebarRefresh(240);
+          } else {
+            viewInstance.renderWikiSidebar();
+          }
+        });
+        textarea.addEventListener('blur', () => {
+          if (typeof viewInstance.flushPendingEditsSoft === 'function') {
+            viewInstance.flushPendingEditsSoft();
+          }
         });
       }
 
@@ -3363,6 +3469,17 @@ class LogicMindMapView extends TextFileView {
     this.isPanning = false;
 
     this.lastTextSelection = null;
+
+    // C1 Debounced Editing, Dirty Tracking & Serialized Durable Flush State
+    this._dirtyRev = 0;
+    this._flushedRev = 0;
+    this._dirtyFields = new Set();
+    this._pendingPersistTimer = null;
+    this._pendingPreviewTimers = new Map();
+    this._pendingWikiRefreshTimer = null;
+    this._pendingAnchorSyncMap = new Map();
+    this._pendingImportedSections = new Map();
+    this._writeQueue = Promise.resolve();
   }
 
   getViewType() {
@@ -3382,7 +3499,9 @@ class LogicMindMapView extends TextFileView {
   async setState(state, result) {
     if (state && state.isUniverse) {
       this.isUniverseView = true;
-      await this.plugin.reconcileUniverseWithVault();
+      if (!state._skipReconcile) {
+        await this.plugin.reconcileUniverseWithVault();
+      }
       this.openAsUniverseView();
       return;
     }
@@ -3408,7 +3527,7 @@ class LogicMindMapView extends TextFileView {
   async onOpen() {
     this.buildWorkspaceDOM();
     this.registerKeyboardShortcuts();
-    if (this.isUniverseView || !this.file) {
+    if ((this.isUniverseView || !this.file) && (!this.doc || !this.isUniverseView)) {
       await this.plugin.reconcileUniverseWithVault();
       this.openAsUniverseView();
     }
@@ -3420,6 +3539,7 @@ class LogicMindMapView extends TextFileView {
 
   setViewData(data, clear) {
     if (clear) {
+      if (typeof this.cancelPendingEditTimers === 'function') this.cancelPendingEditTimers(true);
       this.undoStack = [];
       this.redoStack = [];
     }
@@ -3458,7 +3578,7 @@ class LogicMindMapView extends TextFileView {
     this.selectedNodeIds = new Set([this.doc.rootId]);
     this.checkedSubgroupIds = new Set((this.doc.subgroups || []).map((g) => g.id));
     if (!isUniverse) {
-      this.plugin.mirrorMindmapToUniverse(this.doc, this.file);
+      this.plugin.mirrorMindmapToUniverse(this.doc, this.file, { readOnlyOpen: true });
     }
     this.renderAll();
   }
@@ -3612,6 +3732,7 @@ class LogicMindMapView extends TextFileView {
   }
 
   discardUniverseSafeEditMode() {
+    if (typeof this.cancelPendingEditTimers === 'function') this.cancelPendingEditTimers(true);
     if (this.universeBaselineDoc) {
       this.doc = JSON.parse(JSON.stringify(this.universeBaselineDoc));
     } else {
@@ -3629,6 +3750,9 @@ class LogicMindMapView extends TextFileView {
   }
 
   async commitAndExitUniverseSafeEditMode() {
+    if (typeof this.flushPendingEditsSoft === 'function') {
+      await this.flushPendingEditsSoft();
+    }
     const baseline = this.universeBaselineDoc || this.plugin.buildUniverseMindMapDocument();
     const stagedOps = this.universeStagedOps.slice();
     this.universeSafeEditMode = false;
@@ -3682,8 +3806,168 @@ class LogicMindMapView extends TextFileView {
     }
   }
 
+  markDirty(fieldKey = 'doc') {
+    this._dirtyRev = (this._dirtyRev || 0) + 1;
+    if (!this._dirtyFields) this._dirtyFields = new Set();
+    if (fieldKey) this._dirtyFields.add(fieldKey);
+  }
+
+  cancelPendingEditTimers(clearDirty = false) {
+    if (this._pendingPersistTimer) {
+      clearTimeout(this._pendingPersistTimer);
+      this._pendingPersistTimer = null;
+    }
+    if (this._pendingWikiRefreshTimer) {
+      clearTimeout(this._pendingWikiRefreshTimer);
+      this._pendingWikiRefreshTimer = null;
+    }
+    if (this._pendingPreviewTimers) {
+      this._pendingPreviewTimers.forEach((t) => clearTimeout(t));
+      this._pendingPreviewTimers.clear();
+    }
+    if (clearDirty) {
+      if (this._pendingAnchorSyncMap) this._pendingAnchorSyncMap.clear();
+      if (this._pendingImportedSections) this._pendingImportedSections.clear();
+      if (this._dirtyFields) this._dirtyFields.clear();
+      this._flushedRev = this._dirtyRev || 0;
+    }
+  }
+
+  schedulePreviewRender(key, targetEl, rawText, contextInfo, afterRenderCb = null, delayMs = 180) {
+    if (!this._pendingPreviewTimers) this._pendingPreviewTimers = new Map();
+    const prevTimer = this._pendingPreviewTimers.get(key);
+    if (prevTimer) clearTimeout(prevTimer);
+    const tid = setTimeout(() => {
+      this._pendingPreviewTimers.delete(key);
+      if (!targetEl || !targetEl.isConnected) return;
+      renderRichContent(targetEl, rawText, this, contextInfo);
+      flushRenderMathNow();
+      if (typeof afterRenderCb === 'function') {
+        try {
+          afterRenderCb();
+        } catch (e) {}
+      }
+    }, delayMs);
+    this._pendingPreviewTimers.set(key, tid);
+  }
+
+  scheduleWikiSidebarRefresh(delayMs = 240) {
+    if (this._pendingWikiRefreshTimer) clearTimeout(this._pendingWikiRefreshTimer);
+    this._pendingWikiRefreshTimer = setTimeout(() => {
+      this._pendingWikiRefreshTimer = null;
+      if (this.rootEl && this.rootEl.isConnected) {
+        this.renderWikiSidebar();
+      }
+    }, delayMs);
+  }
+
+  enqueueSerializedWrite(taskFn) {
+    if (!this._writeQueue) this._writeQueue = Promise.resolve();
+    const next = this._writeQueue.then(taskFn, taskFn);
+    this._writeQueue = next.catch(() => {});
+    return next;
+  }
+
+  scheduleDebouncedPersist(delayMs = 800) {
+    if (this._pendingPersistTimer) clearTimeout(this._pendingPersistTimer);
+    this._pendingPersistTimer = setTimeout(() => {
+      this._pendingPersistTimer = null;
+      this.flushPendingEditsSoft();
+    }, delayMs);
+  }
+
+  flushPendingEditsSoft() {
+    if (this._pendingPersistTimer) {
+      clearTimeout(this._pendingPersistTimer);
+      this._pendingPersistTimer = null;
+    }
+    const pendingAnchors = this._pendingAnchorSyncMap ? Array.from(this._pendingAnchorSyncMap.entries()) : [];
+    const pendingImported = this._pendingImportedSections ? Array.from(this._pendingImportedSections.values()) : [];
+    if (this._pendingAnchorSyncMap) this._pendingAnchorSyncMap.clear();
+    if (this._pendingImportedSections) this._pendingImportedSections.clear();
+
+    const targetRev = this._dirtyRev || 0;
+    const needsSave = targetRev > (this._flushedRev || 0) || pendingAnchors.length > 0 || pendingImported.length > 0;
+    if (!needsSave) {
+      return this._writeQueue || Promise.resolve();
+    }
+
+    return this.enqueueSerializedWrite(async () => {
+      let failed = false;
+      for (const [anchorKey, info] of pendingAnchors) {
+        try {
+          if (!this.isUniverseView) {
+            await this.openOrSyncObsidianAnchorNote(anchorKey, info.content, {
+              shouldOpenNote: false,
+              isFirstCreation: Boolean(info.isFirstCreation),
+              throwOnError: true
+            });
+          }
+        } catch (e) {
+          failed = true;
+          if (this._pendingAnchorSyncMap && !this._pendingAnchorSyncMap.has(anchorKey)) {
+            this._pendingAnchorSyncMap.set(anchorKey, info);
+          }
+        }
+      }
+      for (const item of pendingImported) {
+        try {
+          if (this.plugin && typeof this.plugin.updateSpecificMapSectionFromUniverse === 'function') {
+            await this.plugin.updateSpecificMapSectionFromUniverse(
+              item.blockKey,
+              item.targetMapName,
+              item.secData,
+              this.doc ? this.doc.mapName : null
+            );
+          }
+        } catch (e) {
+          failed = true;
+          if (this._pendingImportedSections) {
+            this._pendingImportedSections.set(`${item.blockKey}::${item.targetMapName}`, item);
+          }
+        }
+      }
+      try {
+        await this.persistChanges(false);
+      } catch (e) {
+        failed = true;
+      }
+      if (failed) {
+        if (typeof Notice === 'function') new Notice('Save failed — edits retained in memory and will retry.');
+        return false;
+      }
+      if ((this._dirtyRev || 0) === targetRev) {
+        this._flushedRev = targetRev;
+        if (this._dirtyFields) this._dirtyFields.clear();
+      }
+      return true;
+    });
+  }
+
+  async flushPendingEditsDurable() {
+    const softOk = await this.flushPendingEditsSoft();
+    if (softOk === false) return false;
+    return this.enqueueSerializedWrite(async () => {
+      const targetRev = this._dirtyRev || 0;
+      try {
+        if (!this.isUniverseView && this.file && typeof this.save === 'function') {
+          await this.save();
+        }
+        if ((this._dirtyRev || 0) === targetRev) {
+          this._flushedRev = targetRev;
+          if (this._dirtyFields) this._dirtyFields.clear();
+        }
+        return true;
+      } catch (e) {
+        if (typeof Notice === 'function') new Notice('Save failed — edits retained in memory and will retry.');
+        return false;
+      }
+    });
+  }
+
   undo() {
     if (this.undoStack.length === 0) return;
+    this.cancelPendingEditTimers(true);
     this.redoStack.push(JSON.stringify(this.doc));
     this.doc = JSON.parse(this.undoStack.pop());
     this.persistChanges(false);
@@ -3692,6 +3976,7 @@ class LogicMindMapView extends TextFileView {
 
   redo() {
     if (this.redoStack.length === 0) return;
+    this.cancelPendingEditTimers(true);
     this.undoStack.push(JSON.stringify(this.doc));
     this.doc = JSON.parse(this.redoStack.pop());
     this.persistChanges(false);
@@ -3705,7 +3990,10 @@ class LogicMindMapView extends TextFileView {
     const contentContainer = this.contentEl || this.containerEl.children[1];
     contentContainer.empty();
     contentContainer.style.padding = '0';
+    contentContainer.style.minHeight = '0';
+    contentContainer.style.minWidth = '0';
     contentContainer.style.overflow = 'hidden';
+    contentContainer.style.overflow = 'clip';
 
     this.rootEl = document.createElement('div');
     this.rootEl.className = 'lmm-workspace-container';
@@ -3736,11 +4024,30 @@ class LogicMindMapView extends TextFileView {
     this.stageEl.className = 'lmm-canvas-stage';
     this.viewportEl.appendChild(this.stageEl);
 
-    // Subgroup SVG Bridge Layer + Subgroup Cluster Boxes Layer
-    this.subgroupSvgEl = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-    this.subgroupSvgEl.setAttribute('class', 'lmm-subgroup-svg');
-    this.stageEl.appendChild(this.subgroupSvgEl);
+    this._lastInputWasTab = false;
+    this.registerDomEvent(window, 'keydown', (ev) => {
+      this._lastInputWasTab = ev.key === 'Tab';
+    }, true);
+    this.registerDomEvent(window, 'pointerdown', () => {
+      this._lastInputWasTab = false;
+    }, true);
 
+    this.stageEl.addEventListener('focusin', (ev) => {
+      if (!this._lastInputWasTab) return;
+      const target = ev.target;
+      if (!target || !(target instanceof Element) || !this.viewportEl) return;
+      if (target.closest('.lmm-popup-card')) return;
+      if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+      const nodeEl = target.closest('.lmm-node[data-node-id]');
+      if (!nodeEl) return;
+      const nodeId = nodeEl.getAttribute('data-node-id');
+      const node = nodeId && this.doc && this.doc.nodes ? this.doc.nodes[nodeId] : null;
+      if (node) {
+        this.ensureNodeVisibleInViewport(node, { focusEl: target, onlyIfClipped: true });
+      }
+    });
+
+    // Subgroup Cluster Boxes Layer
     this.subgroupsLayerEl = document.createElement('div');
     this.subgroupsLayerEl.style.position = 'absolute';
     this.subgroupsLayerEl.style.inset = '0';
@@ -3800,13 +4107,34 @@ class LogicMindMapView extends TextFileView {
     this.setupCanvasPanAndZoom();
     this.setupTextSelectionListener();
     this.setupShiftKeySpotlightSuppression();
+    this.setupPopupOutsideClickDismiss();
   }
 
   onClose() {
+    const hasPendingFlush =
+      (this._dirtyRev || 0) > (this._flushedRev || 0) ||
+      Boolean(this._pendingPersistTimer) ||
+      Boolean(this._pendingAnchorSyncMap && this._pendingAnchorSyncMap.size > 0) ||
+      Boolean(this._pendingImportedSections && this._pendingImportedSections.size > 0);
+    if (this._pendingPersistTimer) {
+      clearTimeout(this._pendingPersistTimer);
+      this._pendingPersistTimer = null;
+    }
+    if (this._pendingWikiRefreshTimer) {
+      clearTimeout(this._pendingWikiRefreshTimer);
+      this._pendingWikiRefreshTimer = null;
+    }
+    if (this._pendingPreviewTimers) {
+      this._pendingPreviewTimers.forEach((t) => clearTimeout(t));
+      this._pendingPreviewTimers.clear();
+    }
+    const flushPromise = hasPendingFlush ? this.flushPendingEditsDurable() : Promise.resolve(true);
+
     if (this._pendingGeometrySyncFrame) {
       cancelAnimationFrame(this._pendingGeometrySyncFrame);
       this._pendingGeometrySyncFrame = null;
     }
+    this._geometrySyncCallbacks = [];
     if (this._pendingStageTransformFrame) {
       cancelAnimationFrame(this._pendingStageTransformFrame);
       this._pendingStageTransformFrame = null;
@@ -3831,10 +4159,16 @@ class LogicMindMapView extends TextFileView {
       this._problemEditorResizeObserver.disconnect();
       this._problemEditorResizeObserver = null;
     }
+    const ownerWin = (this.rootEl && this.rootEl.ownerDocument && this.rootEl.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+    closeActiveLightboxForWindow(ownerWin, this);
     if (this.autocompleteEl) this.autocompleteEl.remove();
     if (this.selectionPopoverEl) this.selectionPopoverEl.remove();
-    if (this.magnifierLensEl) this.magnifierLensEl.remove();
+    if (this.magnifierLensEl) {
+      this.magnifierLensEl.style.backgroundImage = 'none';
+      this.magnifierLensEl.remove();
+    }
     if (typeof this.closeShortcutsModal === 'function') this.closeShortcutsModal();
+    return flushPromise;
   }
 
   /**
@@ -3862,6 +4196,135 @@ class LogicMindMapView extends TextFileView {
       }
     });
     this.registerDomEvent(window, 'blur', () => updateShiftState(false));
+  }
+
+  getTopmostOpenPopupEntry() {
+    if (!this.openPopupKeys || this.openPopupKeys.size === 0 || !this.rootEl) return null;
+    const mountedCards = new Map();
+    const cards = this.rootEl.querySelectorAll('.lmm-popup-card[data-popup-uid]');
+    for (const el of cards) {
+      const uid = el.getAttribute('data-popup-uid');
+      if (uid) mountedCards.set(uid, el);
+    }
+    const orderedKeys = Array.from(this.openPopupKeys);
+    for (let i = orderedKeys.length - 1; i >= 0; i--) {
+      const uid = orderedKeys[i];
+      const card = mountedCards.get(uid);
+      if (card) return { uid, card };
+    }
+    return null;
+  }
+
+  closePopupUid(uid, cardEl = null) {
+    if (!uid) return;
+    if (typeof this.flushPendingEditsSoft === 'function') {
+      this.flushPendingEditsSoft();
+    }
+    let targetCard = cardEl && cardEl.isConnected ? cardEl : null;
+    if (!targetCard && this.rootEl) {
+      const cards = this.rootEl.querySelectorAll('.lmm-popup-card[data-popup-uid]');
+      for (const el of cards) {
+        if (el.getAttribute('data-popup-uid') === uid) {
+          targetCard = el;
+          break;
+        }
+      }
+    }
+    if (this.openPopupKeys && targetCard && typeof targetCard.querySelectorAll === 'function') {
+      const descendants = targetCard.querySelectorAll('.lmm-popup-card[data-popup-uid]');
+      for (const childCard of descendants) {
+        const childUid = childCard.getAttribute('data-popup-uid');
+        if (childUid) this.openPopupKeys.delete(childUid);
+      }
+    }
+    if (this.openPopupKeys) {
+      this.openPopupKeys.delete(uid);
+    }
+    this.renderAll();
+  }
+
+  popTopmostOpenPopup() {
+    const top = this.getTopmostOpenPopupEntry();
+    if (!top) return false;
+    this.closePopupUid(top.uid, top.card);
+    return true;
+  }
+
+  setupPopupOutsideClickDismiss() {
+    this._popupPointerDownState = null;
+    if (!this.rootEl) return;
+
+    this.registerDomEvent(
+      this.rootEl,
+      'pointerdown',
+      (ev) => {
+        if (ev.button !== 0) {
+          this._popupPointerDownState = null;
+          return;
+        }
+        const top = this.getTopmostOpenPopupEntry();
+        if (!top) {
+          this._popupPointerDownState = null;
+          return;
+        }
+        const doc = this.rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        const hadOverlayAtDown =
+          Boolean(this.activeContextMenuEl && this.activeContextMenuEl.isConnected) ||
+          Boolean(this.autocompleteEl && this.autocompleteEl.style.display !== 'none') ||
+          Boolean(this.selectionPopoverEl && this.selectionPopoverEl.style.display !== 'none') ||
+          Boolean(doc && doc.querySelector('.lmm-img-zoom-lightbox, .lmm-latex-lightbox-backdrop, .lmm-modal-backdrop, .modal-container'));
+        this._popupPointerDownState = {
+          x: ev.clientX,
+          y: ev.clientY,
+          downInTopCard: Boolean(ev.target && top.card.contains(ev.target)),
+          topUid: top.uid,
+          hadOverlayAtDown
+        };
+      },
+      true
+    );
+
+    this.registerDomEvent(
+      this.rootEl,
+      'click',
+      (ev) => {
+        const down = this._popupPointerDownState;
+        this._popupPointerDownState = null;
+        if (ev.button !== 0) return;
+
+        const top = this.getTopmostOpenPopupEntry();
+        if (!top) return;
+
+        const target = ev.target;
+        if (target && top.card.contains(target)) return;
+
+        if (down) {
+          if (down.hadOverlayAtDown) return;
+          if (down.downInTopCard) return;
+          if (Math.hypot(ev.clientX - down.x, ev.clientY - down.y) > 5) return;
+        }
+
+        if (
+          target &&
+          target.closest &&
+          target.closest(
+            '[data-lmm-keep-popup="1"], .lmm-context-menu, .lmm-autocomplete-container, .lmm-selection-popover, .lmm-img-zoom-lightbox, .lmm-latex-lightbox-backdrop, .lmm-modal-backdrop, .modal-container'
+          )
+        ) {
+          return;
+        }
+
+        const doc = this.rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+        if (doc && doc.querySelector('.lmm-img-zoom-lightbox, .lmm-latex-lightbox-backdrop, .lmm-modal-backdrop, .modal-container')) {
+          return;
+        }
+
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.popTopmostOpenPopup();
+      },
+      true
+    );
   }
 
   scheduleStageTransform() {
@@ -3906,7 +4369,7 @@ class LogicMindMapView extends TextFileView {
     );
 
     this.viewportEl.addEventListener('mousedown', (ev) => {
-      if (ev.target !== this.viewportEl && ev.target !== this.stageEl && ev.target !== this.svgEl && ev.target !== this.subgroupSvgEl) return;
+      if (ev.target !== this.viewportEl && ev.target !== this.stageEl && ev.target !== this.svgEl) return;
       if (ev.button !== 0) return;
 
       this.isPanning = true;
@@ -3918,12 +4381,24 @@ class LogicMindMapView extends TextFileView {
       const hadTransientState =
         Boolean(this.selectedEdgeId) ||
         Boolean(this.activeEditingSection);
+      const prevEdgeId = this.selectedEdgeId;
+      const prevEditNodeId = this.activeEditingSection ? this.activeEditingSection.nodeId : null;
+      if (typeof this.flushPendingEditsSoft === 'function') {
+        this.flushPendingEditsSoft();
+      }
       this.selectedEdgeId = null;
       this.activeEditingSection = null;
       this.problemsListKeyboardActive = false;
       this.hidePopovers();
       if (hadTransientState) {
-        this.renderAll();
+        if (prevEdgeId) {
+          this.syncEndpointRoleBadgesInPlace(prevEdgeId, null);
+        }
+        if (prevEditNodeId) {
+          this.patchSingleNodeDrawerInPlace(prevEditNodeId);
+        } else if (prevEdgeId) {
+          this.renderSolidArrows(this.computeVisibleNodeSet());
+        }
       }
     });
 
@@ -4002,7 +4477,7 @@ class LogicMindMapView extends TextFileView {
     }, { passive: false });
 
     this.viewportEl.addEventListener('dblclick', (ev) => {
-      if (ev.target !== this.viewportEl && ev.target !== this.stageEl && ev.target !== this.svgEl && ev.target !== this.subgroupSvgEl) return;
+      if (ev.target !== this.viewportEl && ev.target !== this.stageEl && ev.target !== this.svgEl) return;
       if (this.isUniverseView) return;
       if (this.mode !== 'edit') return;
       const rect = this.viewportEl.getBoundingClientRect();
@@ -4620,6 +5095,7 @@ class LogicMindMapView extends TextFileView {
     if (changed) {
       const visSet = new Set(visIds);
       this.renderNodes(visSet);
+      flushRenderMathNow();
       this.computeTransientPushOffsets(visSet);
       this.renderSubgroups(visSet);
       this.renderSolidArrows(visSet);
@@ -4635,6 +5111,7 @@ class LogicMindMapView extends TextFileView {
         });
         const visSet = new Set(visIds);
         this.renderNodes(visSet);
+        flushRenderMathNow();
         this.computeTransientPushOffsets(visSet);
         this.renderSubgroups(visSet);
         this.renderSolidArrows(visSet);
@@ -4952,6 +5429,8 @@ class LogicMindMapView extends TextFileView {
       'keydown',
       async (ev) => {
         if (!this.app || !this.app.workspace || this.app.workspace.activeLeaf?.view !== this) return;
+        const ownerDoc = (this.rootEl && this.rootEl.ownerDocument) || document;
+        if (ownerDoc.querySelector('.lmm-lightbox-backdrop')) return;
         const mod = ev.metaKey || ev.ctrlKey;
         const keyLower = (ev.key || '').toLowerCase();
         const activeEl = document.activeElement;
@@ -5112,6 +5591,8 @@ class LogicMindMapView extends TextFileView {
 
     this.registerDomEvent(window, 'keydown', async (ev) => {
       if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+      const ownerDoc = (this.rootEl && this.rootEl.ownerDocument) || document;
+      if (ownerDoc.querySelector('.lmm-lightbox-backdrop')) return;
       if (this.mode !== 'edit') return;
       if (this.isUniverseView && !this.universeSafeEditMode) return;
 
@@ -5202,24 +5683,73 @@ class LogicMindMapView extends TextFileView {
     });
   }
 
-  ensureNodeVisibleInViewport(node) {
+  ensureNodeVisibleInViewport(node, opts = {}) {
     if (!node || !this.viewportEl) return;
+    if (this.viewportEl.scrollLeft !== 0) this.viewportEl.scrollLeft = 0;
+    if (this.viewportEl.scrollTop !== 0) this.viewportEl.scrollTop = 0;
     const vw = this.viewportEl.clientWidth || 800;
     const vh = this.viewportEl.clientHeight || 600;
+    const margin = Math.min(48, Math.max(16, Math.floor(Math.min(vw, vh) * 0.1)));
+    const focusEl = opts && opts.focusEl ? opts.focusEl : null;
+    const onlyIfClipped = Boolean(opts && opts.onlyIfClipped);
+
+    if (focusEl && focusEl.isConnected && typeof focusEl.getBoundingClientRect === 'function') {
+      const vpRect = this.viewportEl.getBoundingClientRect();
+      const fr = focusEl.getBoundingClientRect();
+      if (vpRect && fr && vpRect.width > 0 && vpRect.height > 0 && fr.width > 0 && fr.height > 0) {
+        const fLeft = fr.left - vpRect.left;
+        const fRight = fr.right - vpRect.left;
+        const fTop = fr.top - vpRect.top;
+        const fBottom = fr.bottom - vpRect.top;
+        if (onlyIfClipped && fLeft >= 12 && fRight <= vw - 12 && fTop >= 12 && fBottom <= vh - 12) {
+          return;
+        }
+        let dx = 0;
+        let dy = 0;
+        if (fLeft < margin) dx = margin - fLeft;
+        else if (fRight > vw - margin) dx = vw - margin - fRight;
+        if (fr.height <= vh - 2 * margin) {
+          if (fTop < margin) dy = margin - fTop;
+          else if (fBottom > vh - margin) dy = vh - margin - fBottom;
+        } else {
+          const isLowerCaret =
+            focusEl.tagName === 'TEXTAREA' &&
+            typeof focusEl.selectionStart === 'number' &&
+            typeof focusEl.value === 'string' &&
+            focusEl.value.length > 0 &&
+            focusEl.selectionStart >= focusEl.value.length * 0.5;
+          if (isLowerCaret) {
+            if (fBottom > vh - margin || fBottom < margin) dy = vh - margin - fBottom;
+          } else {
+            if (fTop < margin || fTop > vh - margin) dy = margin - fTop;
+          }
+        }
+        if (dx !== 0 || dy !== 0) {
+          this.panX = Math.round(this.panX + dx);
+          this.panY = Math.round(this.panY + dy);
+          this.updateStageTransform();
+        }
+        return;
+      }
+    }
+
     const { w, h } = this.getNodeBoxDimensions(node);
     const ny = this.getEffectiveNodeY(node);
     const left = node.x * this.zoom + this.panX;
     const top = ny * this.zoom + this.panY;
     const right = (node.x + w) * this.zoom + this.panX;
     const bottom = (ny + h) * this.zoom + this.panY;
-    const margin = 48;
 
     let dx = 0;
     let dy = 0;
     if (left < margin) dx = margin - left;
     else if (right > vw - margin) dx = vw - margin - right;
-    if (top < margin) dy = margin - top;
-    else if (bottom > vh - margin) dy = vh - margin - bottom;
+    if (h * this.zoom > vh - 2 * margin) {
+      if (top < margin || top > vh - margin) dy = margin - top;
+    } else {
+      if (top < margin) dy = margin - top;
+      else if (bottom > vh - margin) dy = vh - margin - bottom;
+    }
 
     if (dx !== 0 || dy !== 0) {
       this.panX = Math.round(this.panX + dx);
@@ -5314,6 +5844,7 @@ class LogicMindMapView extends TextFileView {
       }
 
       if (!this.nodeDimCache) this.nodeDimCache = new Map();
+      flushRenderMathNow();
       if (curEl.offsetWidth > 0 && curEl.offsetHeight > 0) {
         this.nodeDimCache.set(currentId, { w: curEl.offsetWidth, h: curEl.offsetHeight });
       }
@@ -5330,41 +5861,64 @@ class LogicMindMapView extends TextFileView {
         this.renderToolbar();
       }
 
-      requestAnimationFrame(() => {
-        this.syncTransientGeometryNow();
-        this.ensureNodeVisibleInViewport(nextNode);
-      });
+      const targetNodeId = nextNode.id;
+      this.syncTransientGeometryNow(() => {
+        if (!this.rootEl || !this.rootEl.isConnected) return;
+        if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+        const liveNode = this.doc && this.doc.nodes ? this.doc.nodes[targetNodeId] : null;
+        if (!liveNode || !this.selectedNodeIds.has(targetNodeId)) return;
+        this.ensureNodeVisibleInViewport(liveNode);
+      }, { tag: 'nav' });
     } else {
+      const targetNodeId = nextNode.id;
       this.renderAll();
-      requestAnimationFrame(() => {
-        this.ensureNodeVisibleInViewport(nextNode);
-      });
+      this.syncTransientGeometryNow(() => {
+        if (!this.rootEl || !this.rootEl.isConnected) return;
+        if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+        const liveNode = this.doc && this.doc.nodes ? this.doc.nodes[targetNodeId] : null;
+        if (!liveNode || !this.selectedNodeIds.has(targetNodeId)) return;
+        this.ensureNodeVisibleInViewport(liveNode);
+      }, { tag: 'nav' });
     }
     return true;
   }
 
   async commitActiveNodeInputIfFocused() {
     const activeEl = document.activeElement;
-    if (!activeEl || !this.rootEl || !this.rootEl.contains(activeEl)) return;
+    if (!activeEl) return;
+    if (activeEl.classList && activeEl.classList.contains('lmm-drawer-textarea')) {
+      const popupCard = activeEl.closest ? activeEl.closest('.lmm-popup-card') : null;
+      const inRoot = Boolean(this.rootEl && this.rootEl.contains(activeEl));
+      const inWiki = Boolean(this.wikiSidebarEl && this.wikiSidebarEl.contains(activeEl));
+      if (popupCard || inWiki) {
+        if (this.autocompleteEl) this.autocompleteEl.style.display = 'none';
+        await this.flushPendingEditsSoft();
+        return;
+      }
+      if (inRoot) {
+        const activeNodeEl = activeEl.closest ? activeEl.closest('.lmm-node[data-node-id]') : null;
+        if (activeNodeEl) {
+          if (this.autocompleteEl) this.autocompleteEl.style.display = 'none';
+          this.activeEditingSection = null;
+          this.pendingFocusDrawerField = null;
+          await this.flushPendingEditsSoft();
+          return;
+        }
+      }
+    }
+    if (!this.rootEl || !this.rootEl.contains(activeEl)) return;
     const activeNodeEl = activeEl.closest ? activeEl.closest('.lmm-node[data-node-id]') : null;
     if (!activeNodeEl) return;
     const nodeId = activeNodeEl.getAttribute('data-node-id');
     const isNodeTitleInput = Boolean(activeEl.classList && activeEl.classList.contains('lmm-node-title-input'));
-    const isNodeDrawerInput = Boolean(activeEl.classList && activeEl.classList.contains('lmm-drawer-textarea'));
-    if (!isNodeTitleInput && !isNodeDrawerInput) return;
+    if (!isNodeTitleInput) return;
 
     if (this.autocompleteEl) {
       this.autocompleteEl.style.display = 'none';
     }
-    if (isNodeTitleInput) {
-      const editingNode = this.doc.nodes[nodeId];
-      if (editingNode) {
-        await this.commitNodeTitleEdit(editingNode, activeEl.value);
-      }
-    } else if (isNodeDrawerInput) {
-      this.activeEditingSection = null;
-      this.pendingFocusDrawerField = null;
-      this.persistChanges(false);
+    const editingNode = this.doc.nodes[nodeId];
+    if (editingNode) {
+      await this.commitNodeTitleEdit(editingNode, activeEl.value);
     }
   }
 
@@ -5418,10 +5972,11 @@ class LogicMindMapView extends TextFileView {
 
   refreshNodeUnreviewedBadgesInPlace() {
     if (!this.nodeDomMap) return;
+    const tagIndex = this.buildProblemTagIndex();
     this.nodeDomMap.forEach((nodeEl, nodeId) => {
       const node = this.doc.nodes[nodeId];
       if (!node || nodeEl.classList.contains('lmm-completely-hidden')) return;
-      this.updateSingleNodeProblemBadge(nodeEl, node, this.getProblemsTaggedForNode(node));
+      this.updateSingleNodeProblemBadge(nodeEl, node, this.getProblemsTaggedForNode(node, tagIndex));
     });
   }
 
@@ -5852,7 +6407,7 @@ class LogicMindMapView extends TextFileView {
     const curIdx = els.findIndex((el) => el.getAttribute('data-pe-role') === curRole);
     const nextEl = els[(curIdx + 1) % els.length];
     if (nextEl) {
-      nextEl.focus();
+      nextEl.focus({ preventScroll: true });
       if (typeof nextEl.scrollIntoView === 'function') {
         nextEl.scrollIntoView({ block: 'nearest' });
       }
@@ -6199,15 +6754,33 @@ class LogicMindMapView extends TextFileView {
     });
   }
 
-  syncTransientGeometryNow() {
-    if (this._pendingGeometrySyncFrame) cancelAnimationFrame(this._pendingGeometrySyncFrame);
+  syncTransientGeometryNow(onComplete = null, opts = {}) {
+    if (!this._geometrySyncCallbacks) this._geometrySyncCallbacks = [];
+    if (typeof onComplete === 'function') {
+      const tag = (opts && opts.tag) || null;
+      if (tag) {
+        this._geometrySyncCallbacks = this._geometrySyncCallbacks.filter((entry) => entry.tag !== tag);
+      }
+      this._geometrySyncCallbacks.push({ fn: onComplete, tag });
+    }
+    if (this._pendingGeometrySyncFrame) return;
     this._pendingGeometrySyncFrame = requestAnimationFrame(() => {
       this._pendingGeometrySyncFrame = null;
+      if (!this.rootEl || !this.rootEl.isConnected) {
+        this._geometrySyncCallbacks = [];
+        return;
+      }
       const vis = this.computeVisibleNodeSet();
       this.refreshNodeDimensionsCache(vis);
       this.computeTransientPushOffsets(vis);
       this.renderSubgroups(vis);
       this.renderSolidArrows(vis);
+      const cbs = (this._geometrySyncCallbacks || []).splice(0);
+      cbs.forEach((entry) => {
+        try {
+          entry.fn();
+        } catch (e) {}
+      });
     });
   }
 
@@ -6260,12 +6833,17 @@ class LogicMindMapView extends TextFileView {
     return btn;
   }
 
+  getPrimarySelectedNodeId() {
+    const first = this.selectedNodeIds ? Array.from(this.selectedNodeIds)[0] : null;
+    if (first && this.doc && this.doc.nodes && this.doc.nodes[first]) return first;
+    return this.doc ? this.doc.rootId : null;
+  }
+
   /**
    * 1. Render Minimalist Icon-Only Pure English Top Toolbar (Requirement 2)
    */
   renderToolbar() {
     this.toolbarEl.innerHTML = '';
-    const primaryId = Array.from(this.selectedNodeIds)[0] || this.doc.rootId;
 
     const leftBar = document.createElement('div');
     leftBar.className = 'lmm-toolbar-left';
@@ -6354,8 +6932,8 @@ class LogicMindMapView extends TextFileView {
 
       if (!this.isUniverseView) {
         gNodes.append(
-          this.createIconBtn(ICONS.addChild, 'Add Child Block (Shift+→)', () => this.addChildNode(primaryId)),
-          this.createIconBtn(ICONS.addSibling, 'Add Sibling Block (Shift+↑)', () => this.addSiblingNode(primaryId)),
+          this.createIconBtn(ICONS.addChild, 'Add Child Block (Shift+→)', () => this.addChildNode(this.getPrimarySelectedNodeId())),
+          this.createIconBtn(ICONS.addSibling, 'Add Sibling Block (Shift+↑)', () => this.addSiblingNode(this.getPrimarySelectedNodeId())),
           this.createIconBtn(ICONS.addFloat, 'Add Floating Block (Cmd/Ctrl+N)', () => this.addFloatingNodeAtViewportCenter())
         );
       }
@@ -6398,6 +6976,7 @@ class LogicMindMapView extends TextFileView {
         'Add Popup Box Anchor to Selected Text',
         () => this.handleToolbarCreatePopup()
       );
+      popBtn.setAttribute('data-lmm-keep-popup', '1');
       popBtn.addEventListener('mousedown', (ev) => {
         ev.preventDefault();
         this.captureActiveTextareaSelection();
@@ -6471,8 +7050,9 @@ class LogicMindMapView extends TextFileView {
           this.targetReadingNodeId = null;
         } else {
           this.targetReadingModeActive = true;
-          this.targetReadingNodeId = primaryId;
+          this.targetReadingNodeId = this.getPrimarySelectedNodeId();
         }
+        // Invariant: entering/exiting Target Reading Mode preserves all node coordinates (x, y) and viewport pan/zoom
         this.renderAll();
       },
       this.targetReadingModeActive ? 'is-target' : ''
@@ -6559,6 +7139,7 @@ class LogicMindMapView extends TextFileView {
             }
           }
         } else {
+          await this.flushPendingEditsDurable();
           await this.plugin.reconcileUniverseWithVault();
           this.openAsUniverseView();
         }
@@ -7095,6 +7676,8 @@ class LogicMindMapView extends TextFileView {
     }
 
     // 4. Ensure all member components are connected into a single unified contour via shortest obstacle-avoiding bridge
+    const totalCells = rows * cols;
+    const qBuf = new Int32Array(totalCells);
     const findComponents = () => {
       const compId = Array.from({ length: rows }, () => new Int16Array(cols).fill(-1));
       const comps = [];
@@ -7109,17 +7692,21 @@ class LogicMindMapView extends TextFileView {
           if (filled[r][c] && compId[r][c] === -1) {
             const cid = comps.length;
             const cells = [];
-            const q = [[r, c]];
+            let head = 0;
+            let tail = 0;
+            qBuf[tail++] = r * cols + c;
             compId[r][c] = cid;
-            while (q.length > 0) {
-              const [cr, cc] = q.shift();
+            while (head < tail) {
+              const idx = qBuf[head++];
+              const cr = (idx / cols) | 0;
+              const cc = idx - cr * cols;
               cells.push([cr, cc]);
               for (const [dr, dc] of dirs) {
                 const nr = cr + dr;
                 const nc = cc + dc;
                 if (nr >= 1 && nr <= rows - 2 && nc >= 1 && nc <= cols - 2 && filled[nr][nc] && compId[nr][nc] === -1) {
                   compId[nr][nc] = cid;
-                  q.push([nr, nc]);
+                  qBuf[tail++] = nr * cols + nc;
                 }
               }
             }
@@ -7130,6 +7717,8 @@ class LogicMindMapView extends TextFileView {
       return { compId, comps };
     };
 
+    const dist = new Int16Array(totalCells);
+    const parent = new Int32Array(totalCells);
     let guard = 0;
     while (guard < 12) {
       guard++;
@@ -7137,12 +7726,14 @@ class LogicMindMapView extends TextFileView {
       if (comps.length <= 1) break;
 
       // Multi-source BFS from Component 0 through non-obstacle cells to reach the nearest other component
-      const dist = Array.from({ length: rows }, () => new Int16Array(cols).fill(-1));
-      const parent = Array.from({ length: rows }, () => new Array(cols).fill(null));
-      const q = [];
+      dist.fill(-1);
+      parent.fill(-1);
+      let head = 0;
+      let tail = 0;
       comps[0].forEach(([r, c]) => {
-        dist[r][c] = 0;
-        q.push([r, c]);
+        const idx = r * cols + c;
+        dist[idx] = 0;
+        qBuf[tail++] = idx;
       });
 
       const dirs = [
@@ -7151,30 +7742,37 @@ class LogicMindMapView extends TextFileView {
         [1, 0],
         [-1, 0]
       ];
-      let targetCell = null;
-      while (q.length > 0) {
-        const [cr, cc] = q.shift();
+      let targetIdx = -1;
+      while (head < tail) {
+        const idx = qBuf[head++];
+        const cr = (idx / cols) | 0;
+        const cc = idx - cr * cols;
         if (compId[cr][cc] > 0) {
-          targetCell = [cr, cc];
+          targetIdx = idx;
           break;
         }
+        const nextDist = dist[idx] + 1;
         for (const [dr, dc] of dirs) {
           const nr = cr + dr;
           const nc = cc + dc;
-          if (nr >= 1 && nr <= rows - 2 && nc >= 1 && nc <= cols - 2 && !isObs[nr][nc] && dist[nr][nc] === -1) {
-            dist[nr][nc] = dist[cr][cc] + 1;
-            parent[nr][nc] = [cr, cc];
-            q.push([nr, nc]);
+          if (nr >= 1 && nr <= rows - 2 && nc >= 1 && nc <= cols - 2 && !isObs[nr][nc]) {
+            const nIdx = nr * cols + nc;
+            if (dist[nIdx] === -1) {
+              dist[nIdx] = nextDist;
+              parent[nIdx] = idx;
+              qBuf[tail++] = nIdx;
+            }
           }
         }
       }
 
-      if (!targetCell) break;
+      if (targetIdx === -1) break;
 
       // Stamp a smooth 2-cell-wide bridge corridor along the shortest path
-      let curr = targetCell;
-      while (curr) {
-        const [pr, pc] = curr;
+      let curr = targetIdx;
+      while (curr !== -1) {
+        const pr = (curr / cols) | 0;
+        const pc = curr - pr * cols;
         for (let dr = -1; dr <= 1; dr++) {
           for (let dc = -1; dc <= 1; dc++) {
             const nr = pr + dr;
@@ -7184,13 +7782,15 @@ class LogicMindMapView extends TextFileView {
             }
           }
         }
-        curr = parent[pr][pc];
+        curr = parent[curr];
       }
     }
 
     // 5. Flood-fill exterior 0s and fill any interior 0-holes that do NOT contain an obstacle
     const zeroVisited = Array.from({ length: rows }, () => new Uint8Array(cols));
-    const zQueue = [[0, 0]];
+    let zHead = 0;
+    let zTail = 0;
+    qBuf[zTail++] = 0;
     zeroVisited[0][0] = 1;
     const dirs4 = [
       [1, 0],
@@ -7198,14 +7798,16 @@ class LogicMindMapView extends TextFileView {
       [0, 1],
       [0, -1]
     ];
-    while (zQueue.length > 0) {
-      const [cr, cc] = zQueue.shift();
+    while (zHead < zTail) {
+      const idx = qBuf[zHead++];
+      const cr = (idx / cols) | 0;
+      const cc = idx - cr * cols;
       for (const [dr, dc] of dirs4) {
         const nr = cr + dr;
         const nc = cc + dc;
         if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !filled[nr][nc] && !zeroVisited[nr][nc]) {
           zeroVisited[nr][nc] = 1;
-          zQueue.push([nr, nc]);
+          qBuf[zTail++] = nr * cols + nc;
         }
       }
     }
@@ -7213,27 +7815,32 @@ class LogicMindMapView extends TextFileView {
     for (let r = 1; r <= rows - 2; r++) {
       for (let c = 1; c <= cols - 2; c++) {
         if (!filled[r][c] && !zeroVisited[r][c]) {
-          const holeCells = [];
           let hasObs = false;
-          const hq = [[r, c]];
+          let hHead = 0;
+          let hTail = 0;
+          qBuf[hTail++] = r * cols + c;
           zeroVisited[r][c] = 1;
-          while (hq.length > 0) {
-            const [hr, hc] = hq.shift();
-            holeCells.push([hr, hc]);
+          while (hHead < hTail) {
+            const idx = qBuf[hHead++];
+            const hr = (idx / cols) | 0;
+            const hc = idx - hr * cols;
             if (isObs[hr][hc]) hasObs = true;
             for (const [dr, dc] of dirs4) {
               const nr = hr + dr;
               const nc = hc + dc;
               if (nr >= 1 && nr <= rows - 2 && nc >= 1 && nc <= cols - 2 && !filled[nr][nc] && !zeroVisited[nr][nc]) {
                 zeroVisited[nr][nc] = 1;
-                hq.push([nr, nc]);
+                qBuf[hTail++] = nr * cols + nc;
               }
             }
           }
           if (!hasObs) {
-            holeCells.forEach(([hr, hc]) => {
+            for (let k = 0; k < hTail; k++) {
+              const idx = qBuf[k];
+              const hr = (idx / cols) | 0;
+              const hc = idx - hr * cols;
               filled[hr][hc] = 1;
-            });
+            }
           }
         }
       }
@@ -7352,7 +7959,6 @@ class LogicMindMapView extends TextFileView {
    */
   renderSubgroups(visibleNodeIds) {
     this.subgroupsLayerEl.innerHTML = '';
-    this.subgroupSvgEl.innerHTML = '';
 
     const subgroups = (this.doc.subgroups || []).slice();
     // Sort smaller subgroups (fewer nodes) first so inner subgroups have tighter padding and outer subgroups wrap outside them cleanly
@@ -7717,15 +8323,16 @@ class LogicMindMapView extends TextFileView {
     });
   }
 
-  /**
-   * 5. Render Unified Solid Arrows (`uni`: → and `bi`: ↔)
-   */
-  renderSolidArrows(visibleNodeIds) {
-    this.svgEl.innerHTML = '';
-    this.arrowControlsLayerEl.innerHTML = '';
-
-    const defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
-    defs.innerHTML = `
+  ensureArrowSvgStructure() {
+    if (!this.svgEl) return null;
+    let defs = this.svgEl.querySelector ? this.svgEl.querySelector('defs[data-lmm-arrow-defs="1"]') : null;
+    let backBucket = this.svgEl.querySelector ? this.svgEl.querySelector('g.lmm-arrows-back') : null;
+    let frontBucket = this.svgEl.querySelector ? this.svgEl.querySelector('g.lmm-arrows-front') : null;
+    if (!defs || !backBucket || !frontBucket) {
+      this.svgEl.innerHTML = '';
+      defs = document.createElementNS('http://www.w3.org/2000/svg', 'defs');
+      defs.setAttribute('data-lmm-arrow-defs', '1');
+      defs.innerHTML = `
       <marker id="lmm-solid-arrow-end" viewBox="0 0 12 12" refX="10" refY="6"
               markerWidth="7" markerHeight="7" orient="auto">
         <path d="M 1 1.5 L 11 6 L 1 10.5 z" fill="#334155" />
@@ -7751,7 +8358,123 @@ class LogicMindMapView extends TextFileView {
         <path d="M 11 1.5 L 1 6 L 11 10.5 z" fill="#3b82f6" />
       </marker>
     `;
-    this.svgEl.appendChild(defs);
+      backBucket = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      backBucket.setAttribute('class', 'lmm-arrows-back');
+      frontBucket = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      frontBucket.setAttribute('class', 'lmm-arrows-front');
+      this.svgEl.appendChild(defs);
+      this.svgEl.appendChild(backBucket);
+      this.svgEl.appendChild(frontBucket);
+      this._arrowGroupMap = new Map();
+    }
+    if (!this._arrowGroupMap) this._arrowGroupMap = new Map();
+    if (!this.svgEl._lmmArrowClickDelegated) {
+      this.svgEl._lmmArrowClickDelegated = true;
+      this.svgEl.addEventListener('click', (ev) => {
+        const hitEl = ev.target && ev.target.closest ? ev.target.closest('.lmm-arrow-hit[data-edge-id]') : null;
+        if (!hitEl) return;
+        ev.stopPropagation();
+        const edgeId = hitEl.getAttribute('data-edge-id');
+        if (!edgeId) return;
+        this.toggleEdgeSelectionInPlace(edgeId);
+      });
+    }
+    return { backBucket, frontBucket };
+  }
+
+  syncEndpointRoleBadgesInPlace(prevEdgeId, nextEdgeId) {
+    if (!this.nodeDomMap) return;
+    const edges = this.doc && this.doc.edges ? this.doc.edges : [];
+    const prevEdge = prevEdgeId ? edges.find((e) => e.id === prevEdgeId) : null;
+    const nextEdge = nextEdgeId ? edges.find((e) => e.id === nextEdgeId) : null;
+    const affectedIds = new Set();
+    if (prevEdge) {
+      affectedIds.add(prevEdge.fromNodeId);
+      affectedIds.add(prevEdge.toNodeId);
+    }
+    if (nextEdge) {
+      affectedIds.add(nextEdge.fromNodeId);
+      affectedIds.add(nextEdge.toNodeId);
+    }
+    affectedIds.forEach((nid) => {
+      const nodeEl = this.nodeDomMap.get(nid);
+      if (!nodeEl || !nodeEl.isConnected || nodeEl.classList.contains('lmm-completely-hidden')) return;
+      nodeEl.classList.remove('is-arrow-cause', 'is-arrow-effect', 'is-arrow-endpoint');
+      if (nodeEl.querySelectorAll) {
+        nodeEl.querySelectorAll('.lmm-cause-effect-badge').forEach((b) => b.remove());
+      }
+      if (nextEdge && (nextEdge.fromNodeId === nid || nextEdge.toNodeId === nid)) {
+        if (nextEdge.type === 'uni') {
+          const isCause = nextEdge.fromNodeId === nid;
+          nodeEl.classList.add(isCause ? 'is-arrow-cause' : 'is-arrow-effect');
+          const badge = document.createElement('div');
+          badge.className = `lmm-cause-effect-badge ${isCause ? 'is-cause' : 'is-effect'}`;
+          badge.textContent = isCause ? 'CAUSE' : 'EFFECT';
+          nodeEl.appendChild(badge);
+        } else {
+          nodeEl.classList.add('is-arrow-endpoint');
+        }
+      }
+    });
+  }
+
+  toggleEdgeSelectionInPlace(edgeId) {
+    const prevEdgeId = this.selectedEdgeId;
+    this.selectedEdgeId = prevEdgeId === edgeId ? null : edgeId;
+    this.syncEndpointRoleBadgesInPlace(prevEdgeId, this.selectedEdgeId);
+    this.renderSolidArrows(this.computeVisibleNodeSet());
+  }
+
+  patchSingleNodeDrawerInPlace(nodeId, opts = {}) {
+    const node = this.doc && this.doc.nodes ? this.doc.nodes[nodeId] : null;
+    const nodeEl = this.nodeDomMap && this.nodeDomMap.get(nodeId);
+    if (!node || !nodeEl || !nodeEl.isConnected || nodeEl.classList.contains('lmm-completely-hidden')) {
+      this.renderAll();
+      return;
+    }
+    const existingDrawer = nodeEl.querySelector ? nodeEl.querySelector('.lmm-node-drawer') : null;
+    if (existingDrawer) existingDrawer.remove();
+
+    if (node.drawerOpen) {
+      const drawerEl = this.buildNodeFourPartDrawerDOM(node);
+      if (drawerEl) nodeEl.appendChild(drawerEl);
+      flushRenderMathNow();
+    }
+
+    const chevron = nodeEl.querySelector ? nodeEl.querySelector('.lmm-drawer-chevron-btn') : null;
+    if (chevron) {
+      chevron.innerHTML = node.drawerOpen ? ICONS.chevronUp : ICONS.chevronDown;
+      chevron.title = node.drawerOpen ? 'Collapse Details' : 'Expand Details';
+      chevron.setAttribute('data-tooltip', chevron.title);
+    }
+
+    if (!this.nodeDimCache) this.nodeDimCache = new Map();
+    if (nodeEl.offsetWidth > 0 && nodeEl.offsetHeight > 0) {
+      this.nodeDimCache.set(nodeId, { w: nodeEl.offsetWidth, h: nodeEl.offsetHeight });
+    }
+
+    const vis = this.computeVisibleNodeSet();
+    this.computeTransientPushOffsets(vis);
+    this.renderSubgroups(vis);
+    this.renderSolidArrows(vis);
+
+    if (opts && opts.checkToolbarToggle) {
+      const nowAnyDrawerOpen = Object.values(this.doc.nodes || {}).some((n) => vis.has(n.id) && Boolean(n.drawerOpen));
+      if (Boolean(opts.hadAnyDrawerOpen) !== nowAnyDrawerOpen) {
+        this.renderToolbar();
+      }
+    }
+    this.syncTransientGeometryNow();
+  }
+
+  /**
+   * 5. Render Unified Solid Arrows (`uni`: → and `bi`: ↔)
+   */
+  renderSolidArrows(visibleNodeIds) {
+    const buckets = this.ensureArrowSvgStructure();
+    if (!buckets) return;
+    const { backBucket, frontBucket } = buckets;
+    this.arrowControlsLayerEl.innerHTML = '';
 
     const visibleRectsMap = new Map();
     if (visibleNodeIds) {
@@ -7768,12 +8491,13 @@ class LogicMindMapView extends TextFileView {
     });
 
     const portMap = this.computeEdgePortMap(activeEdges, visibleRectsMap);
-    const frontGroups = [];
+    const activeEdgeIds = new Set();
 
     activeEdges.forEach((edge) => {
       const fromNode = this.doc.nodes[edge.fromNodeId];
       const toNode = this.doc.nodes[edge.toNodeId];
       if (!fromNode || !toNode) return;
+      activeEdgeIds.add(edge.id);
 
       const { midX, midY, dPath } = this.computeArrowGeometry(
         fromNode,
@@ -7790,24 +8514,26 @@ class LogicMindMapView extends TextFileView {
             (this.selectedNodeIds.has(edge.fromNodeId) || this.selectedNodeIds.has(edge.toNodeId))
         );
 
-      const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+      let entry = this._arrowGroupMap.get(edge.id);
+      if (!entry || !entry.g || !entry.g.isConnected) {
+        const g = document.createElementNS('http://www.w3.org/2000/svg', 'g');
+        const hit = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        hit.setAttribute('class', 'lmm-arrow-hit');
+        hit.setAttribute('data-edge-id', edge.id);
+        const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+        path.setAttribute('class', 'lmm-arrow-path');
+        g.append(hit, path);
+        entry = { g, hit, path };
+        this._arrowGroupMap.set(edge.id, entry);
+      }
+
+      const { g, hit, path } = entry;
       g.setAttribute(
         'class',
         'lmm-arrow-group' +
           (isSelected ? ' is-selected' : isIncidentSelected ? ' is-incident-selected' : '')
       );
-
-      const hit = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      hit.setAttribute('class', 'lmm-arrow-hit');
       hit.setAttribute('d', dPath);
-      hit.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        this.selectedEdgeId = this.selectedEdgeId === edge.id ? null : edge.id;
-        this.renderAll();
-      });
-
-      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-      path.setAttribute('class', 'lmm-arrow-path');
       path.setAttribute('d', dPath);
       path.setAttribute(
         'marker-end',
@@ -7826,13 +8552,17 @@ class LogicMindMapView extends TextFileView {
               ? 'url(#lmm-solid-arrow-start-inc)'
               : 'url(#lmm-solid-arrow-start)'
         );
+      } else if (typeof path.removeAttribute === 'function') {
+        path.removeAttribute('marker-start');
       }
 
-      g.append(hit, path);
+      // Promotion AND Demotion across fixed back/front buckets
       if (isSelected || isIncidentSelected) {
-        frontGroups.push(g);
-      } else {
-        this.svgEl.appendChild(g);
+        if (isSelected || g.parentNode !== frontBucket) {
+          frontBucket.appendChild(g);
+        }
+      } else if (g.parentNode !== backBucket) {
+        backBucket.appendChild(g);
       }
 
       if (isSelected && this.mode === 'edit' && !this.isUniverseView) {
@@ -7847,7 +8577,8 @@ class LogicMindMapView extends TextFileView {
           () => {
             edge.type = edge.type === 'uni' ? 'bi' : 'uni';
             this.persistChanges(true);
-            this.renderAll();
+            this.renderSolidArrows(this.computeVisibleNodeSet());
+            this.syncEndpointRoleBadgesInPlace(edge.id, edge.id);
           }
         );
         toggleBiBtn.style.width = '22px';
@@ -7858,7 +8589,8 @@ class LogicMindMapView extends TextFileView {
           edge.fromNodeId = edge.toNodeId;
           edge.toNodeId = tmp;
           this.persistChanges(true);
-          this.renderAll();
+          this.renderSolidArrows(this.computeVisibleNodeSet());
+          this.syncEndpointRoleBadgesInPlace(edge.id, edge.id);
         });
         swapBtn.style.width = '22px';
         swapBtn.style.height = '22px';
@@ -7875,9 +8607,13 @@ class LogicMindMapView extends TextFileView {
       }
     });
 
-    frontGroups.forEach((fg) => {
-      this.svgEl.appendChild(fg);
-    });
+    // Prune deleted or filtered-out edge groups
+    for (const [eid, entry] of Array.from(this._arrowGroupMap.entries())) {
+      if (!activeEdgeIds.has(eid)) {
+        if (entry && entry.g && typeof entry.g.remove === 'function') entry.g.remove();
+        this._arrowGroupMap.delete(eid);
+      }
+    }
   }
 
   getNodeRect(node) {
@@ -8172,21 +8908,68 @@ class LogicMindMapView extends TextFileView {
     return { x1, y1, cx1, cy1, cx2, cy2, x2, y2, midX, midY, dPath };
   }
 
+  buildProblemTagIndex() {
+    const index = new Map();
+    const probs = this.doc && this.doc.problems ? this.doc.problems : [];
+    for (let i = 0; i < probs.length; i++) {
+      const p = probs[i];
+      const tags = p && p.tags ? p.tags : [];
+      for (let j = 0; j < tags.length; j++) {
+        const tl = String(tags[j] || '').toLowerCase();
+        if (!tl) continue;
+        let bucket = index.get(tl);
+        if (!bucket) {
+          bucket = [];
+          index.set(tl, bucket);
+        }
+        bucket.push({ prob: p, order: i });
+      }
+    }
+    return index;
+  }
+
+  queryProblemTagIndex(rawTitleOrTag, tagIndex = null) {
+    if (!rawTitleOrTag) return [];
+    const cleanTitle = stripMarkup(rawTitleOrTag).trim();
+    if (!cleanTitle) return [];
+    const idx = tagIndex || this.buildProblemTagIndex();
+    const keys = new Set();
+    keys.add(cleanTitle.toLowerCase());
+    const rawLower = String(rawTitleOrTag).trim().toLowerCase();
+    if (rawLower) keys.add(rawLower);
+    splitAliases(cleanTitle).forEach((a) => {
+      const al = a.toLowerCase();
+      if (al) keys.add(al);
+    });
+    splitAliases(rawTitleOrTag).forEach((a) => {
+      const al = a.toLowerCase();
+      if (al) keys.add(al);
+    });
+    const seenIds = new Set();
+    const matched = [];
+    keys.forEach((k) => {
+      const bucket = idx.get(k);
+      if (!bucket) return;
+      for (let i = 0; i < bucket.length; i++) {
+        const item = bucket[i];
+        if (!seenIds.has(item.prob.id)) {
+          seenIds.add(item.prob.id);
+          matched.push(item);
+        }
+      }
+    });
+    matched.sort((a, b) => a.order - b.order);
+    return matched.map((item) => item.prob);
+  }
+
   /**
    * Find all problems tagged with a Title Block's tag (Requirement 5.2 & 5.3):
    * - In Independent Mindmap: matches problems in this mindmap's `this.doc.problems`.
    * - In Mindmap Universe: matches all problems across the Universe Problem Set (`this.doc.problems`).
    */
-  getProblemsTaggedForNode(node) {
+  getProblemsTaggedForNode(node, tagIndex = null) {
     if (!node || !node.title) return [];
-    const cleanTitle = stripMarkup(node.title).trim();
-    const aliases = splitAliases(cleanTitle).map((a) => a.toLowerCase());
-    return (this.doc.problems || []).filter((p) =>
-      (p.tags || []).some((t) => {
-        const tl = t.toLowerCase();
-        return aliases.includes(tl) || tl === cleanTitle.toLowerCase();
-      })
-    );
+    return this.queryProblemTagIndex(node.title, tagIndex);
   }
 
   /**
@@ -8203,6 +8986,7 @@ class LogicMindMapView extends TextFileView {
     this.nodeDomMap.clear();
     if (!this.nodeDimCache) this.nodeDimCache = new Map();
     this.nodeDimCache.clear();
+    const nodePassTagIndex = this.buildProblemTagIndex();
 
     const activeArrow = this.selectedEdgeId
       ? (this.doc.edges || []).find((e) => e.id === this.selectedEdgeId)
@@ -8343,10 +9127,16 @@ class LogicMindMapView extends TextFileView {
         });
 
         headerEl.appendChild(inp);
-        setTimeout(() => {
-          inp.focus();
+        const targetTitleNodeId = node.id;
+        this.syncTransientGeometryNow(() => {
+          if (!this.rootEl || !this.rootEl.isConnected || !inp.isConnected) return;
+          if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+          if (this.editingNodeTitleId !== targetTitleNodeId) return;
+          inp.focus({ preventScroll: true });
           inp.select();
-        }, 10);
+          const liveNode = this.doc && this.doc.nodes ? this.doc.nodes[targetTitleNodeId] : null;
+          if (liveNode) this.ensureNodeVisibleInViewport(liveNode, { focusEl: inp, onlyIfClipped: true });
+        }, { tag: 'nav' });
       } else {
         const titleWrap = document.createElement('div');
         titleWrap.className = 'lmm-node-title-display' + (node.isTitleAnchor ? ' is-title-anchor' : '');
@@ -8363,6 +9153,7 @@ class LogicMindMapView extends TextFileView {
           zeroBox.className = 'lmm-popup-zero-box';
           const card = document.createElement('div');
           card.className = 'lmm-popup-card';
+          card.setAttribute('data-popup-uid', titlePopupUid);
           card.addEventListener('click', (ev) => ev.stopPropagation());
 
           const head = document.createElement('div');
@@ -8391,8 +9182,7 @@ class LogicMindMapView extends TextFileView {
           closeBtn.innerHTML = ICONS.close;
           closeBtn.addEventListener('click', (ev) => {
             ev.stopPropagation();
-            this.openPopupKeys.delete(titlePopupUid);
-            this.renderAll();
+            this.closePopupUid(titlePopupUid, card);
           });
 
           rightControls.append(obsLink, closeBtn);
@@ -8426,7 +9216,7 @@ class LogicMindMapView extends TextFileView {
       const iconsWrap = document.createElement('div');
       iconsWrap.className = 'lmm-node-header-icons';
 
-      const taggedProblems = this.getProblemsTaggedForNode(node);
+      const taggedProblems = this.getProblemsTaggedForNode(node, nodePassTagIndex);
       const isProbSetOpen = this.problemsPaneOpen && this.problemsFilterNodeId === node.id;
       const probSetBtn = document.createElement('button');
       probSetBtn.className = 'lmm-mini-icon-btn' + (isProbSetOpen || taggedProblems.length > 0 ? ' is-active' : '');
@@ -8443,12 +9233,15 @@ class LogicMindMapView extends TextFileView {
         popToggleBtn.className = 'lmm-mini-icon-btn';
         popToggleBtn.innerHTML = ICONS.popup;
         popToggleBtn.title = 'Toggle Title Definition Popup Box';
+        popToggleBtn.setAttribute('data-popup-trigger-uid', `title_anchor_${node.id}`);
         popToggleBtn.addEventListener('click', (ev) => {
           ev.stopPropagation();
           const key = `title_anchor_${node.id}`;
-          if (this.openPopupKeys.has(key)) this.openPopupKeys.delete(key);
-          else this.openPopupKeys.add(key);
-          this.renderAll();
+          if (this.openPopupKeys.has(key)) this.closePopupUid(key);
+          else {
+            this.openPopupKeys.add(key);
+            this.renderAll();
+          }
         });
         iconsWrap.appendChild(popToggleBtn);
       }
@@ -8459,11 +9252,12 @@ class LogicMindMapView extends TextFileView {
       drawerChevron.title = node.drawerOpen ? 'Collapse Details' : 'Expand Details';
       drawerChevron.addEventListener('click', (ev) => {
         ev.stopPropagation();
+        const hadAnyDrawerOpen = Object.values(this.doc.nodes || {}).some((n) => Boolean(n.drawerOpen));
         node.drawerOpen = !node.drawerOpen;
         this.navTempExpandedNodeId = null;
         this.navLastEdge = null;
         if (!node.drawerOpen) this.navEditedPinnedNodeIds.delete(node.id);
-        this.renderAll();
+        this.patchSingleNodeDrawerInPlace(node.id, { checkToolbarToggle: true, hadAnyDrawerOpen });
       });
       iconsWrap.appendChild(drawerChevron);
 
@@ -8511,7 +9305,12 @@ class LogicMindMapView extends TextFileView {
           } else {
             this.selectedNodeIds.add(node.id);
           }
-          this.renderAll();
+          nodeEl.classList.toggle('is-selected', this.selectedNodeIds.has(node.id));
+          if (node.drawerOpen && this.canEditDirectly()) {
+            this.patchSingleNodeDrawerInPlace(node.id);
+          } else {
+            this.renderSolidArrows(this.computeVisibleNodeSet());
+          }
           return;
         }
 
@@ -8544,7 +9343,14 @@ class LogicMindMapView extends TextFileView {
 
         // Single-Click: Select node & toggle drawer after brief delay to distinguish from dblclick
         this.focusedProblemId = null;
+        const prevSelectedIds = Array.from(this.selectedNodeIds || []);
         this.selectedNodeIds = new Set([node.id]);
+        prevSelectedIds.forEach((pid) => {
+          if (pid === node.id) return;
+          const pEl = this.nodeDomMap && this.nodeDomMap.get(pid);
+          if (pEl) pEl.classList.remove('is-selected');
+        });
+        nodeEl.classList.add('is-selected');
         tracker.singleClickTimer = setTimeout(() => {
           tracker.singleClickTimer = null;
           if (tracker.count !== 1) return;
@@ -8560,11 +9366,19 @@ class LogicMindMapView extends TextFileView {
             this.renderAll();
             return;
           }
+          if (this.canEditDirectly()) {
+            prevSelectedIds.forEach((pid) => {
+              if (pid !== node.id && this.doc.nodes[pid] && this.doc.nodes[pid].drawerOpen) {
+                this.patchSingleNodeDrawerInPlace(pid);
+              }
+            });
+          }
+          const hadAnyDrawerOpen = Object.values(this.doc.nodes || {}).some((n) => Boolean(n.drawerOpen));
           node.drawerOpen = !node.drawerOpen;
           this.navTempExpandedNodeId = null;
           this.navLastEdge = null;
           if (!node.drawerOpen) this.navEditedPinnedNodeIds.delete(node.id);
-          this.renderAll();
+          this.patchSingleNodeDrawerInPlace(node.id, { checkToolbarToggle: true, hadAnyDrawerOpen });
         }, 210);
       });
 
@@ -8575,13 +9389,14 @@ class LogicMindMapView extends TextFileView {
 
       // 4-Section Collapsible Node Drawer
       if (node.drawerOpen) {
-        const drawerEl = this.buildNodeFourPartDrawerDOM(node);
+        const drawerEl = this.buildNodeFourPartDrawerDOM(node, nodePassTagIndex);
         if (drawerEl) nodeEl.appendChild(drawerEl);
       }
 
       this.nodesLayerEl.appendChild(nodeEl);
     });
 
+    flushRenderMathNow();
     this.refreshNodeDimensionsCache(visibleNodeIds);
   }
 
@@ -8935,7 +9750,7 @@ class LogicMindMapView extends TextFileView {
   /**
    * Build the 4-Section Collapsible Drawer for a Title Block
    */
-  buildNodeFourPartDrawerDOM(node) {
+  buildNodeFourPartDrawerDOM(node, tagIndex = null) {
     const drawerEl = document.createElement('div');
     drawerEl.className = 'lmm-node-drawer';
     drawerEl.addEventListener('click', (ev) => ev.stopPropagation());
@@ -9056,28 +9871,60 @@ class LogicMindMapView extends TextFileView {
               const nextKey = sectionOrder[(idx + 1) % sectionOrder.length];
               this.activeEditingSection = { nodeId: node.id, fieldKey: nextKey };
               this.pendingFocusDrawerField = { nodeId: node.id, fieldKey: nextKey };
-              this.persistChanges(false);
-              this.renderAll();
+              this.flushPendingEditsSoft();
+              this.patchSingleNodeDrawerInPlace(node.id);
             }
           } else if (ev.key === 'Escape') {
             ev.preventDefault();
             ev.stopPropagation();
             this.activeEditingSection = null;
-            this.persistChanges(false);
-            this.renderAll();
+            this.flushPendingEditsSoft();
+            this.patchSingleNodeDrawerInPlace(node.id);
           }
         });
 
+        let lastMeasuredNodeH = 0;
         ta.addEventListener('input', (ev) => {
           const newVal = ev.target.value;
+          const nodeEl = this.nodeDomMap && this.nodeDomMap.get(node.id);
+          const preInputH = nodeEl ? nodeEl.offsetHeight : 0;
           adjustHeight();
-          onUpdate(newVal);
-          renderRichContent(rendered, newVal, this, {
-            ownerType: 'node',
-            ownerId: node.id,
-            field: fieldKey
-          });
-          this.syncTransientGeometryNow();
+          if (typeof onUpdate === 'function') {
+            onUpdate(newVal, { debounced: true });
+          }
+          const postTaH = nodeEl ? nodeEl.offsetHeight : 0;
+          lastMeasuredNodeH = postTaH;
+          if (Math.abs(postTaH - preInputH) > 1) {
+            this.syncTransientGeometryNow();
+          }
+          if (typeof this.schedulePreviewRender === 'function') {
+            this.schedulePreviewRender(
+              `node:${node.id}:${fieldKey}`,
+              rendered,
+              newVal,
+              {
+                ownerType: 'node',
+                ownerId: node.id,
+                field: fieldKey
+              },
+              () => {
+                const liveNodeEl = this.nodeDomMap && this.nodeDomMap.get(node.id);
+                const postPreviewH = liveNodeEl ? liveNodeEl.offsetHeight : 0;
+                if (Math.abs(postPreviewH - lastMeasuredNodeH) > 1) {
+                  lastMeasuredNodeH = postPreviewH;
+                  this.syncTransientGeometryNow();
+                }
+              },
+              180
+            );
+          } else {
+            renderRichContent(rendered, newVal, this, {
+              ownerType: 'node',
+              ownerId: node.id,
+              field: fieldKey
+            });
+            this.syncTransientGeometryNow();
+          }
         });
 
         ta.addEventListener('blur', () => {
@@ -9085,10 +9932,13 @@ class LogicMindMapView extends TextFileView {
             if (this.pendingFocusDrawerField) return;
             const activeEl = document.activeElement;
             if (activeEl && this.autocompleteEl && this.autocompleteEl.contains(activeEl)) return;
+            const dirtyPending = (this._dirtyRev || 0) > (this._flushedRev || 0) || Boolean(this._pendingPersistTimer);
             if (this.activeEditingSection && this.activeEditingSection.nodeId === node.id && this.activeEditingSection.fieldKey === fieldKey) {
               this.activeEditingSection = null;
-              this.persistChanges(false);
-              this.renderAll();
+              this.flushPendingEditsSoft();
+              this.patchSingleNodeDrawerInPlace(node.id);
+            } else if (dirtyPending) {
+              this.flushPendingEditsSoft();
             }
           }, 120);
         });
@@ -9098,12 +9948,13 @@ class LogicMindMapView extends TextFileView {
           nodeId: node.id,
           onCommitText: (val) => {
             adjustHeight();
-            onUpdate(val);
+            onUpdate(val, { debounced: false });
             renderRichContent(rendered, val, this, {
               ownerType: 'node',
               ownerId: node.id,
               field: fieldKey
             });
+            flushRenderMathNow();
             this.syncTransientGeometryNow();
           }
         });
@@ -9114,12 +9965,24 @@ class LogicMindMapView extends TextFileView {
           this.pendingFocusDrawerField.fieldKey === fieldKey
         ) {
           this.pendingFocusDrawerField = null;
-          setTimeout(() => {
-            ta.focus();
+          const targetDrawerNodeId = node.id;
+          const targetDrawerFieldKey = fieldKey;
+          this.syncTransientGeometryNow(() => {
+            if (!this.rootEl || !this.rootEl.isConnected || !ta.isConnected) return;
+            if (this.app && this.app.workspace && this.app.workspace.activeLeaf?.view !== this) return;
+            if (
+              !this.activeEditingSection ||
+              this.activeEditingSection.nodeId !== targetDrawerNodeId ||
+              this.activeEditingSection.fieldKey !== targetDrawerFieldKey
+            ) {
+              return;
+            }
+            ta.focus({ preventScroll: true });
             const len = ta.value.length;
             ta.setSelectionRange(len, len);
-            ta.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          }, 15);
+            const liveNode = this.doc && this.doc.nodes ? this.doc.nodes[targetDrawerNodeId] : null;
+            if (liveNode) this.ensureNodeVisibleInViewport(liveNode, { focusEl: ta, onlyIfClipped: true });
+          }, { tag: 'nav' });
         }
 
         sec.appendChild(ta);
@@ -9133,10 +9996,16 @@ class LogicMindMapView extends TextFileView {
         'Global Definition',
         'globalDef',
         node.globalDef,
-        (val) => {
+        (val, updOpts = {}) => {
           node.globalDef = val;
-          this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true });
-          this.persistChanges(false);
+          if (updOpts && updOpts.debounced) {
+            this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true, deferNoteSync: true });
+            this.markDirty(`node:${node.id}:globalDef`);
+            this.scheduleDebouncedPersist(800);
+          } else {
+            this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true });
+            this.persistChanges(false);
+          }
         },
         true,
         false
@@ -9148,9 +10017,14 @@ class LogicMindMapView extends TextFileView {
         'Global Notes',
         'globalNotes',
         node.globalNotes,
-        (val) => {
+        (val, updOpts = {}) => {
           node.globalNotes = val;
-          this.persistChanges(false);
+          if (updOpts && updOpts.debounced) {
+            this.markDirty(`node:${node.id}:globalNotes`);
+            this.scheduleDebouncedPersist(800);
+          } else {
+            this.persistChanges(false);
+          }
         },
         false,
         false
@@ -9165,9 +10039,14 @@ class LogicMindMapView extends TextFileView {
             `def in ${mName}`,
             `mapDef_${mName}`,
             secData.def || '',
-            (val) => {
+            (val, updOpts = {}) => {
               secData.def = val;
-              this.persistChanges(false);
+              if (updOpts && updOpts.debounced) {
+                this.markDirty(`node:${node.id}:mapDef_${mName}`);
+                this.scheduleDebouncedPersist(800);
+              } else {
+                this.persistChanges(false);
+              }
             },
             true,
             true
@@ -9178,9 +10057,14 @@ class LogicMindMapView extends TextFileView {
             `${mName}`,
             `mapNotes_${mName}`,
             secData.notes || '',
-            (val) => {
+            (val, updOpts = {}) => {
               secData.notes = val;
-              this.persistChanges(false);
+              if (updOpts && updOpts.debounced) {
+                this.markDirty(`node:${node.id}:mapNotes_${mName}`);
+                this.scheduleDebouncedPersist(800);
+              } else {
+                this.persistChanges(false);
+              }
             },
             false,
             true
@@ -9193,10 +10077,16 @@ class LogicMindMapView extends TextFileView {
           `def in ${mapName}`,
           'localDef',
           node.localDef,
-          (val) => {
+          (val, updOpts = {}) => {
             node.localDef = val;
-            this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true });
-            this.persistChanges(false);
+            if (updOpts && updOpts.debounced) {
+              this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true, deferNoteSync: true });
+              this.markDirty(`node:${node.id}:localDef`);
+              this.scheduleDebouncedPersist(800);
+            } else {
+              this.syncNodeDefinitionToAnchor(node, { isFirstCreation: true });
+              this.persistChanges(false);
+            }
           },
           true,
           true
@@ -9208,9 +10098,14 @@ class LogicMindMapView extends TextFileView {
           `${mapName}`,
           'localNotes',
           node.localNotes,
-          (val) => {
+          (val, updOpts = {}) => {
             node.localNotes = val;
-            this.persistChanges(false);
+            if (updOpts && updOpts.debounced) {
+              this.markDirty(`node:${node.id}:localNotes`);
+              this.scheduleDebouncedPersist(800);
+            } else {
+              this.persistChanges(false);
+            }
           },
           false,
           true
@@ -9222,14 +10117,26 @@ class LogicMindMapView extends TextFileView {
         node.importedMapKeys.forEach((otherMap) => {
           if (otherMap === mapName || !uBlock.mapSections[otherMap]) return;
           const otherSec = uBlock.mapSections[otherMap];
+          const uBlkKey = node.universeBlockKey || node.title;
           appendSection(
             buildSection(
               `def in ${otherMap}`,
               `impDef_${otherMap}`,
               otherSec.def || '',
-              (val) => {
+              (val, updOpts = {}) => {
                 otherSec.def = val;
-                this.plugin.updateSpecificMapSectionFromUniverse(node.universeBlockKey || node.title, otherMap, otherSec);
+                if (updOpts && updOpts.debounced) {
+                  if (!this._pendingImportedSections) this._pendingImportedSections = new Map();
+                  this._pendingImportedSections.set(`${uBlkKey}::${otherMap}`, {
+                    blockKey: uBlkKey,
+                    targetMapName: otherMap,
+                    secData: otherSec
+                  });
+                  this.markDirty(`imp:${uBlkKey}:${otherMap}`);
+                  this.scheduleDebouncedPersist(800);
+                } else {
+                  this.plugin.updateSpecificMapSectionFromUniverse(uBlkKey, otherMap, otherSec, mapName);
+                }
               },
               true,
               true
@@ -9240,9 +10147,20 @@ class LogicMindMapView extends TextFileView {
               `${otherMap}`,
               `impNotes_${otherMap}`,
               otherSec.notes || '',
-              (val) => {
+              (val, updOpts = {}) => {
                 otherSec.notes = val;
-                this.plugin.updateSpecificMapSectionFromUniverse(node.universeBlockKey || node.title, otherMap, otherSec);
+                if (updOpts && updOpts.debounced) {
+                  if (!this._pendingImportedSections) this._pendingImportedSections = new Map();
+                  this._pendingImportedSections.set(`${uBlkKey}::${otherMap}`, {
+                    blockKey: uBlkKey,
+                    targetMapName: otherMap,
+                    secData: otherSec
+                  });
+                  this.markDirty(`imp:${uBlkKey}:${otherMap}`);
+                  this.scheduleDebouncedPersist(800);
+                } else {
+                  this.plugin.updateSpecificMapSectionFromUniverse(uBlkKey, otherMap, otherSec, mapName);
+                }
               },
               false,
               true
@@ -9270,7 +10188,7 @@ class LogicMindMapView extends TextFileView {
     }
 
     if (this.problemLinkageActive && node.isTitleAnchor) {
-      const linked = this.buildLinkedProblemsDOM(node.title);
+      const linked = this.buildLinkedProblemsDOM(node.title, tagIndex);
       if (linked) drawerEl.appendChild(linked);
     }
 
@@ -9304,6 +10222,18 @@ class LogicMindMapView extends TextFileView {
     };
     if (!this.doc.invokedAnchorKeys.includes(key)) {
       this.doc.invokedAnchorKeys.push(key);
+    }
+
+    if (options && options.deferNoteSync) {
+      if (!this.isUniverseView && ((options.isFirstCreation && !isDefaultPlaceholderTitle(key)) || existingEntry?.notePath)) {
+        if (!this._pendingAnchorSyncMap) this._pendingAnchorSyncMap = new Map();
+        const prevPending = this._pendingAnchorSyncMap.get(key);
+        this._pendingAnchorSyncMap.set(key, {
+          content: combinedDef,
+          isFirstCreation: Boolean((prevPending && prevPending.isFirstCreation) || options.isFirstCreation)
+        });
+      }
+      return;
     }
 
     if (options.isFirstCreation && !isDefaultPlaceholderTitle(key)) {
@@ -9880,7 +10810,7 @@ class LogicMindMapView extends TextFileView {
     return { term: canonicalKey, content: '' };
   }
 
-  updateAnchorContent(canonicalKey, newContent) {
+  updateAnchorContent(canonicalKey, newContent, opts = {}) {
     const prev = this.doc.popupDictionary[canonicalKey] || (this.plugin.universe.anchors && this.plugin.universe.anchors[canonicalKey]) || {};
     this.doc.popupDictionary[canonicalKey] = {
       ...prev,
@@ -9896,6 +10826,19 @@ class LogicMindMapView extends TextFileView {
         n.globalDef = newContent;
       }
     });
+    if (opts && opts.deferWrite) {
+      if (!this.isUniverseView) {
+        if (!this._pendingAnchorSyncMap) this._pendingAnchorSyncMap = new Map();
+        const prevPending = this._pendingAnchorSyncMap.get(canonicalKey);
+        this._pendingAnchorSyncMap.set(canonicalKey, {
+          content: newContent,
+          isFirstCreation: Boolean(prevPending && prevPending.isFirstCreation)
+        });
+      }
+      this.markDirty(`anchor:${canonicalKey}`);
+      this.scheduleDebouncedPersist(800);
+      return;
+    }
     if (!this.isUniverseView) {
       this.openOrSyncObsidianAnchorNote(canonicalKey, newContent, {
         shouldOpenNote: false,
@@ -10019,7 +10962,9 @@ class LogicMindMapView extends TextFileView {
       if (options.shouldOpenNote && existingFile) {
         await this.app.workspace.openLinkText(existingFile.path, '', true);
       }
-    } catch (e) {}
+    } catch (e) {
+      if (options && options.throwOnError) throw e;
+    }
   }
 
   async deleteObsidianAnchorNoteForMindmap(anchorTerm, anchorEntry = null) {
@@ -10563,6 +11508,8 @@ class LogicMindMapView extends TextFileView {
         .map((x) => x.entry);
     }
 
+    const wikiTagIndex = this.problemLinkageActive ? this.buildProblemTagIndex() : null;
+
     items.forEach((entry) => {
       const card = document.createElement('div');
       card.className = 'lmm-accordion-card';
@@ -10616,7 +11563,7 @@ class LogicMindMapView extends TextFileView {
         okBtn.style.height = '22px';
 
         h.append(renInp, okBtn);
-        setTimeout(() => renInp.focus(), 10);
+        setTimeout(() => renInp.focus({ preventScroll: true }), 10);
       } else {
         const termSpan = document.createElement('span');
         termSpan.style.color = '#0033cc';
@@ -10626,11 +11573,7 @@ class LogicMindMapView extends TextFileView {
         h.appendChild(termSpan);
 
         const rightBox = document.createElement('div');
-        rightBox.className = 'lmm-node-header-icons';
-        rightBox.style.opacity = '1';
-        rightBox.style.maxWidth = 'none';
-        rightBox.style.pointerEvents = 'auto';
-        rightBox.style.background = 'transparent';
+        rightBox.className = 'lmm-panel-card-icons';
 
         const renBtn = this.createIconBtn(ICONS.editMode, 'Rename Anchor (Updates all occurrences in mindmap)', () => {
           this.guardUniverseEdit(() => {
@@ -10682,7 +11625,9 @@ class LogicMindMapView extends TextFileView {
         obsBadge.title = 'Open Obsidian reference note';
         obsBadge.addEventListener('click', async (ev) => {
           ev.stopPropagation();
-          await this.openOrSyncObsidianAnchorNote(entry.term, entry.content, {
+          await this.flushPendingEditsDurable();
+          const liveEntry = this.resolveAnchorData(entry.term);
+          await this.openOrSyncObsidianAnchorNote(entry.term, (liveEntry && liveEntry.content) || '', {
             shouldOpenNote: true,
             isFirstCreation: false
           });
@@ -10706,12 +11651,15 @@ class LogicMindMapView extends TextFileView {
           ta.value = entry.content || '';
           ta.addEventListener('input', (ev) => {
             const val = ev.target.value;
-            this.updateAnchorContent(entry.term, val);
-            renderRichContent(contentBox, val, this, {
+            this.updateAnchorContent(entry.term, val, { deferWrite: true });
+            this.schedulePreviewRender(`wiki:${entry.term}`, contentBox, val, {
               ownerType: 'wiki',
               ownerId: entry.term,
               field: 'wiki'
             });
+          });
+          ta.addEventListener('blur', () => {
+            this.flushPendingEditsSoft();
           });
           body.appendChild(ta);
         } else if (this.isUniverseView && !this.universeSafeEditMode) {
@@ -10724,7 +11672,7 @@ class LogicMindMapView extends TextFileView {
         }
 
         if (this.problemLinkageActive) {
-          const linked = this.buildLinkedProblemsDOM(entry.term);
+          const linked = this.buildLinkedProblemsDOM(entry.term, wikiTagIndex);
           if (linked) body.appendChild(linked);
         }
         card.appendChild(body);
@@ -10764,6 +11712,7 @@ class LogicMindMapView extends TextFileView {
 
     const newCard = this.buildProblemCardDOM(prob, false, null, null);
     oldCard.replaceWith(newCard);
+    flushRenderMathNow();
 
     // Synchronously size auto-height textareas BEFORE anchoring/focusing so no 1-frame rAF jump occurs
     newCard.querySelectorAll('textarea').forEach((ta) => {
@@ -11078,7 +12027,16 @@ class LogicMindMapView extends TextFileView {
       });
     }
 
-    // Restore exact visual position by anchor card (never reset to 0 even when focusing an edit field!)
+    if (lazyRenderTasks.length > 0 && (visibleProblems.length <= 20 || typeof IntersectionObserver === 'undefined')) {
+      lazyRenderTasks.forEach((task) => task.render());
+    }
+    flushRenderMathNow();
+
+    listEl.querySelectorAll('.is-editing-problem textarea').forEach((ta) => {
+      if (typeof ta._lmmAutoResize === 'function') ta._lmmAutoResize(true);
+    });
+
+    // Restore exact visual position by anchor card AFTER synchronous rendering and editor sizing
     const escIdFn = (id) => (typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(id) : String(id).replace(/"/g, '\\"'));
     let restoredByAnchor = false;
     if (anchorProblemId) {
@@ -11095,47 +12053,83 @@ class LogicMindMapView extends TextFileView {
       listEl.scrollTop = prevScrollTop;
     }
 
-    if (lazyRenderTasks.length > 0) {
-      if (visibleProblems.length <= 20 || typeof IntersectionObserver === 'undefined') {
-        lazyRenderTasks.forEach((task) => task.render());
-      } else {
-        const taskByCard = new Map(lazyRenderTasks.map((t) => [t.el, t]));
-        this._problemCardObserver = new IntersectionObserver(
-          (entries, obs) => {
-            const listRect = listEl.getBoundingClientRect();
-            entries.forEach((entry) => {
-              if (!entry.isIntersecting) return;
-              const task = taskByCard.get(entry.target);
-              if (task && !task.done) {
-                task.done = true;
-                const cardEl = task.el;
-                const beforeRect = cardEl.getBoundingClientRect();
-                const beforeH = cardEl.offsetHeight;
-                const isAboveViewport = beforeRect.bottom <= listRect.top + 4;
-                task.render();
-                if (cardEl.dataset) delete cardEl.dataset.lmmLazyPending;
-                const afterH = cardEl.offsetHeight;
-                if (
-                  afterH > 0 &&
-                  this._problemCardHeightCache &&
-                  !cardEl.classList.contains('is-editing-problem') &&
-                  !this.expandedProblemIds.has(task.probId)
-                ) {
-                  this._problemCardHeightCache.set(task.probId, afterH);
-                }
-                if (isAboveViewport && afterH !== beforeH) {
-                  listEl.scrollTop += afterH - beforeH;
-                }
+    if (lazyRenderTasks.length > 0 && visibleProblems.length > 20 && typeof IntersectionObserver !== 'undefined') {
+      const taskByCard = new Map(lazyRenderTasks.map((t) => [t.el, t]));
+      this._problemCardObserver = new IntersectionObserver(
+        (entries, obs) => {
+          const pending = [];
+          entries.forEach((entry) => {
+            if (!entry.isIntersecting) return;
+            const task = taskByCard.get(entry.target);
+            obs.unobserve(entry.target);
+            if (task && !task.done) pending.push(task);
+          });
+          if (pending.length === 0) return;
+
+          // Phase 1 (Batch Read): locate visible anchor card and measure top before DOM writes
+          const listRect = listEl.getBoundingClientRect();
+          const allCards = Array.from(listEl.querySelectorAll('.lmm-accordion-card[data-problem-id]'));
+          let visAnchorCard = null;
+          let visAnchorTopBefore = null;
+          for (const card of allCards) {
+            if (card.dataset && card.dataset.lmmLazyPending === '1') continue;
+            const r = card.getBoundingClientRect();
+            if (r.bottom > listRect.top + 2 && r.top < listRect.bottom - 2) {
+              visAnchorCard = card;
+              visAnchorTopBefore = r.top;
+              break;
+            }
+          }
+          if (!visAnchorCard) {
+            for (const card of allCards) {
+              const r = card.getBoundingClientRect();
+              if (r.bottom > listRect.top + 2 && r.top < listRect.bottom - 2) {
+                visAnchorCard = card;
+                visAnchorTopBefore = r.top;
+                break;
               }
-              obs.unobserve(entry.target);
-            });
-          },
-          { root: listEl, rootMargin: '260px 0px' }
-        );
-        lazyRenderTasks.forEach((task) => {
-          this._problemCardObserver.observe(task.el);
-        });
-      }
+            }
+          }
+
+          // Phase 2 (Batch Write + Single MathJax Flush)
+          const prevOverflowAnchor = listEl.style.overflowAnchor;
+          listEl.style.overflowAnchor = 'none';
+          pending.forEach((task) => {
+            task.done = true;
+            task.render();
+            if (task.el.dataset) delete task.el.dataset.lmmLazyPending;
+          });
+          flushRenderMathNow();
+
+          // Phase 3 (Batch Read + Single Scroll Compensation; CSS overflow-anchor owns subsequent image decode)
+          pending.forEach((task) => {
+            const cardEl = task.el;
+            const afterH = cardEl.offsetHeight;
+            const hasPendingImg = Array.from(cardEl.querySelectorAll('img')).some((im) => !im.complete);
+            if (
+              afterH > 0 &&
+              !hasPendingImg &&
+              this._problemCardHeightCache &&
+              !cardEl.classList.contains('is-editing-problem') &&
+              !this.expandedProblemIds.has(task.probId)
+            ) {
+              this._problemCardHeightCache.set(task.probId, afterH);
+            }
+          });
+          if (visAnchorCard && visAnchorCard.isConnected && visAnchorTopBefore !== null) {
+            const visAnchorTopAfter = visAnchorCard.getBoundingClientRect().top;
+            const drift = visAnchorTopAfter - visAnchorTopBefore;
+            if (Math.abs(drift) > 0.5) {
+              listEl.scrollTop += Math.round(drift);
+            }
+          }
+          listEl.style.overflowAnchor = prevOverflowAnchor || '';
+        },
+        { root: listEl, rootMargin: '260px 0px' }
+      );
+      lazyRenderTasks.forEach((task) => {
+        this._problemCardObserver.observe(task.el);
+      });
     }
 
     if (this.pendingProblemFocusRole && this.editingProblemId) {
@@ -11145,9 +12139,6 @@ class LogicMindMapView extends TextFileView {
         `.lmm-accordion-card[data-problem-id="${escIdFn(this.editingProblemId)}"]`
       );
       if (editCard) {
-        editCard.querySelectorAll('textarea').forEach((ta) => {
-          if (typeof ta._lmmAutoResize === 'function') ta._lmmAutoResize(true);
-        });
         if (role === 'search') {
           const listRect = listEl.getBoundingClientRect();
           const cardRect = editCard.getBoundingClientRect();
@@ -11494,11 +12485,7 @@ class LogicMindMapView extends TextFileView {
     head.appendChild(nameSpan);
 
     const headIcons = document.createElement('div');
-    headIcons.className = 'lmm-node-header-icons';
-    headIcons.style.opacity = '1';
-    headIcons.style.maxWidth = 'none';
-    headIcons.style.pointerEvents = 'auto';
-    headIcons.style.background = 'transparent';
+    headIcons.className = 'lmm-panel-card-icons';
 
     if (isEditing) {
       const texSearchToggleBtn = this.createIconBtn(
@@ -11737,7 +12724,7 @@ class LogicMindMapView extends TextFileView {
           }
           this.problemShowTexSearchIds.delete(prob.id);
           sBox.remove();
-          if (qTaRef) qTaRef.focus();
+          if (qTaRef) qTaRef.focus({ preventScroll: true });
         };
 
         const renderHitFeedback = (onSubmit = false) => {
@@ -11850,7 +12837,7 @@ class LogicMindMapView extends TextFileView {
           for (const entry of entries) {
             const el = entry.target;
             const w = entry.contentRect ? entry.contentRect.width : 0;
-            if (w > 0 && (el._lmmLastW === 0 || Math.abs(w - el._lmmLastW) > 1)) {
+            if (w > 0 && (el._lmmLastW === 0 || Math.abs(w - el._lmmLastW) > 1.5)) {
               el._lmmLastW = w;
               if (typeof el._lmmAutoResize === 'function') el._lmmAutoResize(false);
             }
@@ -11860,33 +12847,54 @@ class LogicMindMapView extends TextFileView {
 
       const bindProblemTextareaAutoHeight = (ta, opts) => {
         let lastAutoHeight = 0;
+        let lastScrollH = 0;
         let userResized = false;
+        let pointerStartH = 0;
         ta._lmmLastW = 0;
+        ta._lmmInitSized = false;
+
+        ta.addEventListener('pointerdown', () => {
+          pointerStartH = ta.offsetHeight;
+        });
+        ta.addEventListener('mouseup', () => {
+          if (pointerStartH > 0 && Math.abs(ta.offsetHeight - pointerStartH) > 4) {
+            userResized = true;
+            lastAutoHeight = ta.offsetHeight;
+          }
+          pointerStartH = 0;
+        });
 
         const adjust = (force = false) => {
           if (!ta.isConnected || ta.offsetWidth === 0) return;
           if (!force && userResized) return;
-          if (!force && lastAutoHeight > 0 && Math.abs(ta.offsetHeight - lastAutoHeight) > 4) {
-            userResized = true;
-            return;
-          }
           const listContainer = ta.closest('.lmm-panel-list');
           const prevListScrollTop = listContainer ? listContainer.scrollTop : null;
           const prevTaScrollTop = ta.scrollTop;
           const paneH = listContainer && listContainer.clientHeight > 0 ? listContainer.clientHeight : window.innerHeight;
           const maxAutoH = Math.max(opts.maxFloor, Math.min(opts.maxCeil, Math.round(paneH * opts.maxRatio)));
+          if (!force && lastAutoHeight > 0 && ta.offsetHeight === lastAutoHeight && lastScrollH > 0 && ta.scrollHeight === lastScrollH) {
+            return;
+          }
           const borderOffset = Math.max(0, ta.offsetHeight - ta.clientHeight);
           ta.style.height = 'auto';
-          const rawH = Math.ceil(ta.scrollHeight + borderOffset);
+          const sh = ta.scrollHeight;
+          const rawH = Math.ceil(sh + borderOffset);
           const nextH = Math.max(opts.minH, Math.min(maxAutoH, rawH));
           ta.style.height = `${nextH}px`;
           lastAutoHeight = nextH;
+          lastScrollH = sh;
+          const cs = typeof getComputedStyle === 'function' ? getComputedStyle(ta) : null;
+          const padX = cs ? (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) : 16;
+          ta._lmmLastW = Math.max(0, ta.clientWidth - padX);
+          ta._lmmInitSized = true;
           if (listContainer && prevListScrollTop !== null) listContainer.scrollTop = prevListScrollTop;
           ta.scrollTop = prevTaScrollTop;
         };
 
         ta._lmmAutoResize = (force = false) => adjust(force);
-        requestAnimationFrame(() => adjust(true));
+        requestAnimationFrame(() => {
+          if (!ta._lmmInitSized && ta.isConnected) adjust(true);
+        });
         if (this._problemEditorResizeObserver) {
           this._problemEditorResizeObserver.observe(ta);
         }
@@ -12273,7 +13281,7 @@ class LogicMindMapView extends TextFileView {
         renderTagDropdown(true);
         this.refreshNodeUnreviewedBadgesInPlace();
         this.persistChanges(false);
-        tagInp.focus();
+        tagInp.focus({ preventScroll: true });
       };
 
       tagInp.addEventListener('focus', () => {
@@ -12684,8 +13692,18 @@ class LogicMindMapView extends TextFileView {
   }
 
   openImageOverallZoomLightbox(dataUrl, titleText = 'Image Preview') {
+    const ownerDoc = (this.rootEl && this.rootEl.ownerDocument) || document;
+    const ownerWin = ownerDoc.defaultView || window;
+    closeActiveLightboxForWindow(ownerWin);
+
+    const prevActiveEl = ownerDoc.activeElement;
     const backdrop = document.createElement('div');
     backdrop.className = 'lmm-lightbox-backdrop';
+    backdrop.tabIndex = -1;
+    backdrop.style.outline = 'none';
+    backdrop.setAttribute('role', 'dialog');
+    backdrop.setAttribute('aria-modal', 'true');
+    backdrop.setAttribute('aria-label', titleText);
 
     let scale = 1.0;
     let panX = 0;
@@ -12739,6 +13757,7 @@ class LogicMindMapView extends TextFileView {
     const img = document.createElement('img');
     img.className = 'lmm-lightbox-img';
     img.src = dataUrl;
+    img.alt = titleText || 'Image Preview';
     img.draggable = false;
 
     const applyTransform = () => {
@@ -12768,9 +13787,36 @@ class LogicMindMapView extends TextFileView {
       }
     });
 
+    let closed = false;
+    const onWindowMouseUp = () => {
+      isDragging = false;
+      viewport.classList.remove('is-panning');
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+        closeLightbox();
+      }
+    };
     const closeLightbox = () => {
-      if (this.magnifierLensEl) this.magnifierLensEl.style.display = 'none';
+      if (closed) return;
+      closed = true;
+      ownerWin.removeEventListener('mouseup', onWindowMouseUp);
+      ownerWin.removeEventListener('keydown', onKey, true);
+      const active = _lmmActiveLightboxesByWin.get(ownerWin);
+      if (active && active.close === closeLightbox) {
+        _lmmActiveLightboxesByWin.delete(ownerWin);
+      }
+      if (this.magnifierLensEl) {
+        this.magnifierLensEl.style.display = 'none';
+        this.magnifierLensEl.style.backgroundImage = 'none';
+      }
       backdrop.remove();
+      if (prevActiveEl && prevActiveEl.isConnected && typeof prevActiveEl.focus === 'function') {
+        prevActiveEl.focus({ preventScroll: true });
+      }
     };
     closeBtn.addEventListener('click', closeLightbox);
     backdrop.addEventListener('click', (ev) => {
@@ -12810,10 +13856,7 @@ class LogicMindMapView extends TextFileView {
       }
     });
 
-    window.addEventListener('mouseup', () => {
-      isDragging = false;
-      viewport.classList.remove('is-panning');
-    });
+    ownerWin.addEventListener('mouseup', onWindowMouseUp);
 
     viewport.addEventListener('wheel', (ev) => {
       ev.preventDefault();
@@ -12822,17 +13865,15 @@ class LogicMindMapView extends TextFileView {
       applyTransform();
     }, { passive: false });
 
-    const onKey = (ev) => {
-      if (ev.key === 'Escape') {
-        window.removeEventListener('keydown', onKey);
-        closeLightbox();
-      }
-    };
-    window.addEventListener('keydown', onKey);
+    ownerWin.addEventListener('keydown', onKey, true);
+    _lmmActiveLightboxesByWin.set(ownerWin, { close: closeLightbox, ownerView: this });
 
     viewport.appendChild(img);
     backdrop.append(toolbar, viewport);
-    document.body.appendChild(backdrop);
+    ownerDoc.body.appendChild(backdrop);
+    if (typeof backdrop.focus === 'function') {
+      backdrop.focus({ preventScroll: true });
+    }
   }
 
   renameProblemLinksInMindmap(oldProbName, newProbName) {
@@ -12998,11 +14039,8 @@ class LogicMindMapView extends TextFileView {
     }, 40);
   }
 
-  buildLinkedProblemsDOM(tagKey) {
-    const aliases = splitAliases(tagKey).map((a) => a.toLowerCase());
-    const matchedProblems = (this.doc.problems || []).filter((p) =>
-      (p.tags || []).some((t) => aliases.includes(t.toLowerCase()) || t.toLowerCase() === tagKey.toLowerCase())
-    );
+  buildLinkedProblemsDOM(tagKey, tagIndex = null) {
+    const matchedProblems = this.queryProblemTagIndex(tagKey, tagIndex);
     if (matchedProblems.length === 0) return null;
 
     const box = document.createElement('div');
@@ -13489,9 +14527,24 @@ class LogicMindMapView extends TextFileView {
 
     // Measure node heights at 100% title scale (--lmm-title-zoom-comp = 1) so zoomed-out semantic title wrapping
     // never inflates card heights or leaves stale arrow ports after zooming back in
+    const visIdsForLayout = this.computeVisibleNodeSet();
     const prevTitleCompStr = this.stageEl ? this.stageEl.style.getPropertyValue('--lmm-title-zoom-comp') : '';
-    if (this.stageEl) this.stageEl.style.setProperty('--lmm-title-zoom-comp', '1');
-    this.renderNodes(this.computeVisibleNodeSet());
+    const hadInteracting = Boolean(this.rootEl && this.rootEl.classList && this.rootEl.classList.contains('is-interacting'));
+    const allVisInDom =
+      Boolean(this.nodesLayerEl && this.nodeDomMap) &&
+      allNodes.every((n) => {
+        if (!visIdsForLayout.has(n.id)) return true;
+        const el = this.nodeDomMap.get(n.id);
+        return Boolean(el && el.isConnected);
+      });
+    if (this.rootEl && this.rootEl.classList) this.rootEl.classList.add('is-interacting');
+    if (this.stageEl) {
+      this.stageEl.style.setProperty('--lmm-title-zoom-comp', '1');
+      void this.stageEl.offsetHeight;
+    }
+    if (!allVisInDom) {
+      this.renderNodes(visIdsForLayout);
+    }
 
     const edges = (this.doc.edges || []).filter(
       (e) => this.doc.nodes[e.fromNodeId] && this.doc.nodes[e.toNodeId] && e.fromNodeId !== e.toNodeId
@@ -13543,6 +14596,9 @@ class LogicMindMapView extends TextFileView {
     });
     if (this.stageEl && prevTitleCompStr) {
       this.stageEl.style.setProperty('--lmm-title-zoom-comp', prevTitleCompStr);
+    }
+    if (this.rootEl && this.rootEl.classList && !hadInteracting) {
+      this.rootEl.classList.remove('is-interacting');
     }
 
     // 3. Build Adjacency & Degree Maps
@@ -14626,11 +15682,15 @@ class TexProblemBankIndex {
     this.app = app;
     this.fileCache = new Map();
     this.banks = new Map();
+    this._dirty = true;
   }
 
   invalidatePath(path) {
-    if (path && this.fileCache.has(path)) {
-      this.fileCache.delete(path);
+    if (path) {
+      this._dirty = true;
+      if (this.fileCache.has(path)) {
+        this.fileCache.delete(path);
+      }
     }
   }
 
@@ -14700,10 +15760,12 @@ class TexProblemBankIndex {
     if (!this.app || !this.app.vault) return;
     const texFiles = this.app.vault.getFiles().filter((f) => f.extension === 'tex');
     const livePaths = new Set(texFiles.map((f) => f.path));
+    let anyChanged = Boolean(force || this._dirty);
 
     for (const cachedPath of Array.from(this.fileCache.keys())) {
       if (!livePaths.has(cachedPath)) {
         this.fileCache.delete(cachedPath);
+        anyChanged = true;
       }
     }
 
@@ -14711,12 +15773,15 @@ class TexProblemBankIndex {
       const mtime = (file.stat && file.stat.mtime) || 0;
       const prev = this.fileCache.get(file.path);
       if (!force && prev && prev.mtime === mtime) continue;
+      anyChanged = true;
       try {
         const content = await this.app.vault.read(file);
         const parsed = this.parseBankFile(content, file.path);
         this.fileCache.set(file.path, { mtime, ...parsed });
       } catch (e) {}
     }
+
+    if (!anyChanged) return;
 
     const nextBanks = new Map();
     for (const entry of this.fileCache.values()) {
@@ -14751,6 +15816,7 @@ class TexProblemBankIndex {
       });
     }
     this.banks = nextBanks;
+    this._dirty = false;
   }
 
   getBanksList() {
@@ -14781,6 +15847,10 @@ class LogicMindMapPlugin extends Plugin {
     } catch (e) {}
     await this.initializeStorageAndUniverse();
     this.texBankIndex = new TexProblemBankIndex(this.app);
+    this._reconcileInFlight = null;
+    this._reconcilePendingRerun = false;
+    this._reconcileFileCache = new Map();
+    this._lastSavedUniverseJson = null;
 
     this.registerView(
       VIEW_TYPE_LOGIC_MINDMAP,
@@ -14822,8 +15892,17 @@ class LogicMindMapPlugin extends Plugin {
           this.texBankIndex.invalidatePath(file.path);
         }
         if (file && file.extension === EXTENSION_LMM) {
+          this.invalidateReconcileCache(file.path);
           await this.reconcileUniverseWithVault();
           this.refreshOpenUniverseViews();
+        }
+      })
+    );
+
+    this.registerEvent(
+      this.app.vault.on('modify', (file) => {
+        if (file && file.extension === EXTENSION_LMM) {
+          this.invalidateReconcileCache(file.path);
         }
       })
     );
@@ -14834,8 +15913,22 @@ class LogicMindMapPlugin extends Plugin {
           this.texBankIndex.invalidatePath(oldPath);
           if (file) this.texBankIndex.invalidatePath(file.path);
         }
+        if ((file && file.extension === EXTENSION_LMM) || (oldPath && oldPath.endsWith(`.${EXTENSION_LMM}`))) {
+          this.invalidateReconcileCache(oldPath);
+          if (file) this.invalidateReconcileCache(file.path);
+        }
       })
     );
+
+    if (this.app && this.app.workspace && typeof this.app.workspace.on === 'function') {
+      this.registerEvent(
+        this.app.workspace.on('quit', (tasks) => {
+          if (tasks && typeof tasks.addPromise === 'function') {
+            tasks.addPromise(this.flushAllOpenViewsDurable());
+          }
+        })
+      );
+    }
 
     this.addRibbonIcon('git-fork', 'New Logic & LaTeX MindMap', async () => {
       await this.createNewMindMapFileInFolder('');
@@ -15167,26 +16260,52 @@ class LogicMindMapPlugin extends Plugin {
     new Notice(`Created ${fileName}`);
   }
 
-  async openUniverseLeaf() {
-    await this.reconcileUniverseWithVault();
+  invalidateReconcileCache(path) {
+    if (path && this._reconcileFileCache) {
+      this._reconcileFileCache.delete(path);
+    }
+  }
 
+  async flushAllOpenViewsDurable() {
+    if (!this.app || !this.app.workspace) return;
+    const leaves = [
+      ...this.app.workspace.getLeavesOfType(VIEW_TYPE_LOGIC_MINDMAP),
+      ...this.app.workspace.getLeavesOfType(VIEW_TYPE_MINDMAP_UNIVERSE)
+    ];
+    for (const leaf of leaves) {
+      const view = leaf && leaf.view;
+      if (view && typeof view.flushPendingEditsDurable === 'function') {
+        try {
+          await view.flushPendingEditsDurable();
+        } catch (e) {}
+      }
+    }
+  }
+
+  async openUniverseLeaf() {
     const existingLeaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_MINDMAP_UNIVERSE);
     if (existingLeaves.length > 0) {
       const leaf = existingLeaves[0];
       if (leaf.view instanceof LogicMindMapView) {
+        if (leaf.view.universeSafeEditMode) {
+          this.app.workspace.revealLeaf(leaf);
+          return;
+        }
+        await this.reconcileUniverseWithVault();
         leaf.view.openAsUniverseView();
       }
       this.app.workspace.revealLeaf(leaf);
       return;
     }
 
+    await this.reconcileUniverseWithVault();
     const leaf = this.app.workspace.getLeaf(true);
     await leaf.setViewState({
       type: VIEW_TYPE_MINDMAP_UNIVERSE,
-      state: { isUniverse: true },
+      state: { isUniverse: true, _skipReconcile: true },
       active: true
     });
-    if (leaf.view instanceof LogicMindMapView) {
+    if (leaf.view instanceof LogicMindMapView && !leaf.view.isUniverseView) {
       leaf.view.openAsUniverseView();
     }
     this.app.workspace.revealLeaf(leaf);
@@ -15210,12 +16329,55 @@ class LogicMindMapPlugin extends Plugin {
     const leaves = this.app.workspace.getLeavesOfType(VIEW_TYPE_LOGIC_MINDMAP);
     leaves.forEach(async (leaf) => {
       if (leaf.view instanceof LogicMindMapView && !leaf.view.isUniverseView && leaf.view.file) {
-        if (skipMapName && leaf.view.file.basename === skipMapName) return;
+        const view = leaf.view;
+        if (skipMapName && view.file.basename === skipMapName) return;
+        const targetFile = view.file;
+        const filePath = targetFile.path;
+        const revBefore = view._dirtyRev || 0;
         try {
-          const raw = await this.app.vault.read(leaf.view.file);
-          const parsed = normalizeMindMapDocument(JSON.parse(raw), leaf.view.file.basename);
-          leaf.view.doc = parsed;
-          leaf.view.renderAll();
+          const raw = await this.app.vault.read(targetFile);
+          if (!view.file || view.file.path !== filePath) return;
+          const parsed = normalizeMindMapDocument(JSON.parse(raw), targetFile.basename);
+          const isDirty =
+            (view._dirtyRev || 0) !== revBefore ||
+            (view._dirtyRev || 0) > (view._flushedRev || 0) ||
+            Boolean(view._pendingPersistTimer);
+          if (!isDirty) {
+            view.doc = parsed;
+            view.renderAll();
+            return;
+          }
+
+          // Multi-tab field-level merge: integrate non-conflicting incoming global updates while preserving local edits & active textarea
+          const dirtyFields = view._dirtyFields || new Set();
+          const localNodes = (view.doc && view.doc.nodes) || {};
+          const byUKey = new Map();
+          Object.values(localNodes).forEach((ln) => {
+            const k = ln.universeBlockKey || stripMarkup(ln.title).trim();
+            if (k) byUKey.set(k, ln);
+          });
+          Object.values(parsed.nodes || {}).forEach((inNode) => {
+            const k = inNode.universeBlockKey || stripMarkup(inNode.title).trim();
+            const localNode = localNodes[inNode.id] || (k ? byUKey.get(k) : null);
+            if (!localNode) return;
+            for (const f of ['title', 'globalDef', 'globalNotes']) {
+              const isActivelyEditing = Boolean(
+                (f === 'title' && view.editingNodeTitleId === localNode.id) ||
+                (view.activeEditingSection && view.activeEditingSection.nodeId === localNode.id && view.activeEditingSection.fieldKey === f)
+              );
+              if (!dirtyFields.has(`node:${localNode.id}:${f}`) && !isActivelyEditing) {
+                if (typeof inNode[f] === 'string' && localNode[f] !== inNode[f]) {
+                  localNode[f] = inNode[f];
+                }
+              }
+            }
+          });
+          if (!view.doc.popupDictionary) view.doc.popupDictionary = {};
+          Object.entries(parsed.popupDictionary || {}).forEach(([aKey, aEntry]) => {
+            if (!dirtyFields.has(`anchor:${aKey}`)) {
+              view.doc.popupDictionary[aKey] = aEntry;
+            }
+          });
         } catch (e) {}
       }
     });
@@ -15225,174 +16387,301 @@ class LogicMindMapPlugin extends Plugin {
    * Reconcile `this.store.universe` against all `.lmm` files in the vault (including Subgroups per Req 3.1–3.3!)
    */
   async reconcileUniverseWithVault() {
-    try {
-      const files = this.app.vault.getFiles().filter((f) => f.extension === EXTENSION_LMM);
-      if (files.length === 0) return;
+    if (this._reconcileInFlight) {
+      this._reconcilePendingRerun = true;
+      return this._reconcileInFlight;
+    }
 
-      const u = this.store.universe;
-      const oldPositions = {};
-      Object.entries(u.blocks || {}).forEach(([k, b]) => {
-        oldPositions[k] = { x: b.x, y: b.y, width: b.width, height: b.height };
-      });
+    const run = (async () => {
+      try {
+        do {
+          this._reconcilePendingRerun = false;
+          const files = this.app.vault
+            .getFiles()
+            .filter((f) => f.extension === EXTENSION_LMM)
+            .slice()
+            .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
-      const nextBlocks = {};
-      const nextAnchors = {};
-      const nextEdges = [];
-      const nextSubgroups = {};
-      const nextProblems = {};
+          const prevU = this.store.universe || { blocks: {}, anchors: {}, edges: [], subgroups: {}, problems: {} };
 
-      for (const file of files) {
-        try {
-          const raw = await this.app.vault.read(file);
-          const parsed = JSON.parse(raw);
-          const mapName = file.basename;
-          parsed.mapName = mapName;
-          const doc = normalizeMindMapDocument(parsed, mapName);
-
-          if (JSON.stringify(doc.invokedAnchorKeys) !== JSON.stringify(parsed.invokedAnchorKeys)) {
-            await this.app.vault.modify(file, JSON.stringify(doc, null, 2));
+          if (files.length === 0) {
+            if (this._reconcilePendingRerun) continue;
+            const emptyUniverse = {
+              blocks: {},
+              anchors: {},
+              edges: [],
+              subgroups: {},
+              problems: {}
+            };
+            this.store.universe = emptyUniverse;
+            const nextJson = JSON.stringify(emptyUniverse);
+            if (nextJson !== this._lastSavedUniverseJson) {
+              await this.saveData(this.store);
+              this._lastSavedUniverseJson = nextJson;
+            }
+            break;
           }
 
-          // 1. Collect Nodes -> Universe Blocks
-          Object.values(doc.nodes || {}).forEach((node) => {
-            const cleanTitle = stripMarkup(node.title).trim();
-            if (!cleanTitle) return;
-            const uKey = node.universeBlockKey || cleanTitle;
+          if (!this._reconcileFileCache) this._reconcileFileCache = new Map();
+          const livePaths = new Set(files.map((f) => f.path));
+          for (const cachedPath of Array.from(this._reconcileFileCache.keys())) {
+            if (!livePaths.has(cachedPath)) this._reconcileFileCache.delete(cachedPath);
+          }
 
-            if (!nextBlocks[uKey]) {
-              const prevPos = oldPositions[uKey] || {};
-              nextBlocks[uKey] = {
-                key: uKey,
-                title: cleanTitle,
-                globalDef: node.globalDef || '',
-                globalNotes: node.globalNotes || '',
-                isTitleAnchor: node.isTitleAnchor !== false,
-                needsEdit: Boolean(node.needsEdit),
-                needsEditByMap: { [mapName]: Boolean(node.needsEdit) },
-                color: node.color || '#ffffff',
-                x: prevPos.x,
-                y: prevPos.y,
-                width: node.width || prevPos.width || null,
-                height: node.height || prevPos.height || null,
-                mapSections: {},
-                originMaps: [mapName]
-              };
-            } else {
-              if (!nextBlocks[uKey].originMaps.includes(mapName)) {
-                nextBlocks[uKey].originMaps.push(mapName);
+          // Parallel read + parse (non-mutating), keyed by mtime + size
+          const parsedEntries = await Promise.all(
+            files.map(async (file) => {
+              const mapName = file.basename;
+              const mtime = (file.stat && file.stat.mtime) || 0;
+              const size = (file.stat && file.stat.size) || 0;
+              const cached = this._reconcileFileCache.get(file.path);
+              if (cached && cached.mtime === mtime && cached.size === size) {
+                return { ok: true, file, mapName, doc: cached.doc };
               }
-              if (!nextBlocks[uKey].needsEditByMap) nextBlocks[uKey].needsEditByMap = {};
-              nextBlocks[uKey].needsEditByMap[mapName] = Boolean(node.needsEdit);
-              nextBlocks[uKey].needsEdit = Object.values(nextBlocks[uKey].needsEditByMap).some(Boolean);
-              if (node.globalDef) nextBlocks[uKey].globalDef = node.globalDef;
-              if (node.globalNotes) nextBlocks[uKey].globalNotes = node.globalNotes;
-            }
-
-            nextBlocks[uKey].mapSections[mapName] = {
-              def: node.localDef || '',
-              notes: node.localNotes || ''
-            };
-          });
-
-          // 2. Collect Alive Anchors -> Universe Anchors
-          const aliveKeys = computeAliveAnchorKeysInDoc(doc);
-          aliveKeys.forEach((aKey) => {
-            const anchor = doc.popupDictionary[aKey];
-            if (!anchor) return;
-            if (!nextAnchors[aKey]) {
-              nextAnchors[aKey] = {
-                term: aKey,
-                content: anchor.content || '',
-                originMap: anchor.originMap || mapName,
-                originMaps: [mapName],
-                notePath: anchor.notePath || (u.anchors[aKey] && u.anchors[aKey].notePath) || null
-              };
-            } else {
-              if (!nextAnchors[aKey].originMaps.includes(mapName)) {
-                nextAnchors[aKey].originMaps.push(mapName);
-              }
-              if (anchor.content && !nextAnchors[aKey].content) {
-                nextAnchors[aKey].content = anchor.content;
-              }
-              if (anchor.notePath && !nextAnchors[aKey].notePath) {
-                nextAnchors[aKey].notePath = anchor.notePath;
-              }
-            }
-          });
-
-          // 3. Collect Edges -> Universe Edges
-          (doc.edges || []).forEach((edge) => {
-            const fromN = doc.nodes[edge.fromNodeId];
-            const toN = doc.nodes[edge.toNodeId];
-            if (!fromN || !toN) return;
-            const fromKey = fromN.universeBlockKey || stripMarkup(fromN.title).trim();
-            const toKey = toN.universeBlockKey || stripMarkup(toN.title).trim();
-            nextEdges.push({
-              id: `${mapName}_${edge.id}`,
-              originMap: mapName,
-              fromKey,
-              toKey,
-              type: edge.type || 'uni'
-            });
-          });
-
-          // 4. Collect Subgroups -> Universe Subgroups (Requirements 3.1, 3.2, 3.3)
-          (doc.subgroups || []).forEach((sg, idx) => {
-            const sgName = (sg.name || '').trim();
-            if (!sgName) return;
-            const blockKeys = (sg.nodeIds || [])
-              .map((nid) => doc.nodes[nid])
-              .filter(Boolean)
-              .map((n) => n.universeBlockKey || stripMarkup(n.title).trim())
-              .filter(Boolean);
-            if (blockKeys.length === 0) return;
-
-            if (!nextSubgroups[sgName]) {
-              nextSubgroups[sgName] = {
-                name: sgName,
-                color: sg.color || pickSubgroupColor(Object.keys(nextSubgroups).length + idx),
-                mapNodeKeys: {
-                  [mapName]: Array.from(new Set(blockKeys))
+              try {
+                const raw = await this.app.vault.read(file);
+                const parsed = JSON.parse(raw);
+                parsed.mapName = mapName;
+                const doc = normalizeMindMapDocument(parsed, mapName);
+                if (JSON.stringify(doc.invokedAnchorKeys) !== JSON.stringify(parsed.invokedAnchorKeys)) {
+                  this.invalidateReconcileCache(file.path);
+                  await this.app.vault.modify(file, JSON.stringify(doc, null, 2));
                 }
-              };
-            } else {
-              nextSubgroups[sgName].mapNodeKeys[mapName] = Array.from(
-                new Set([...(nextSubgroups[sgName].mapNodeKeys[mapName] || []), ...blockKeys])
-              );
+                const afterMtime = (file.stat && file.stat.mtime) || mtime;
+                const afterSize = (file.stat && file.stat.size) || size;
+                this._reconcileFileCache.set(file.path, { mtime: afterMtime, size: afterSize, doc });
+                return { ok: true, file, mapName, doc };
+              } catch (e) {
+                return { ok: false, file, mapName, error: e };
+              }
+            })
+          );
+
+          // If another reconcile was requested while reading/modifying, do NOT publish stale snapshot
+          if (this._reconcilePendingRerun) continue;
+
+          const oldPositions = {};
+          Object.entries(prevU.blocks || {}).forEach(([k, b]) => {
+            oldPositions[k] = { x: b.x, y: b.y, width: b.width, height: b.height };
+          });
+
+          const nextBlocks = {};
+          const nextAnchors = {};
+          const nextEdges = [];
+          const nextSubgroups = {};
+          const nextProblems = {};
+          const failedMaps = new Set();
+
+          // Deterministic sequential merge in sorted file.path order
+          for (const item of parsedEntries) {
+            if (!item.ok) {
+              failedMaps.add(item.mapName);
+              continue;
             }
-          });
+            const { mapName, doc } = item;
 
-          // 5. Collect Problems -> Universe Problems
-          (doc.problems || []).forEach((prob) => {
-            const uProbName = `[${mapName}]${prob.name}`;
-            nextProblems[uProbName] = {
-              ...prob,
-              id: `${mapName}_${prob.id}`,
-              rawId: prob.id,
-              name: uProbName,
-              rawName: prob.name,
-              originMap: mapName
-            };
-          });
-        } catch (e) {}
+            // 1. Collect Nodes -> Universe Blocks
+            Object.values(doc.nodes || {}).forEach((node) => {
+              const cleanTitle = stripMarkup(node.title).trim();
+              if (!cleanTitle) return;
+              const uKey = node.universeBlockKey || cleanTitle;
+
+              if (!nextBlocks[uKey]) {
+                const prevPos = oldPositions[uKey] || {};
+                nextBlocks[uKey] = {
+                  key: uKey,
+                  title: cleanTitle,
+                  globalDef: node.globalDef || '',
+                  globalNotes: node.globalNotes || '',
+                  isTitleAnchor: node.isTitleAnchor !== false,
+                  needsEdit: Boolean(node.needsEdit),
+                  needsEditByMap: { [mapName]: Boolean(node.needsEdit) },
+                  color: node.color || '#ffffff',
+                  x: prevPos.x,
+                  y: prevPos.y,
+                  width: node.width || prevPos.width || null,
+                  height: node.height || prevPos.height || null,
+                  mapSections: {},
+                  originMaps: [mapName]
+                };
+              } else {
+                if (!nextBlocks[uKey].originMaps.includes(mapName)) {
+                  nextBlocks[uKey].originMaps.push(mapName);
+                }
+                if (!nextBlocks[uKey].needsEditByMap) nextBlocks[uKey].needsEditByMap = {};
+                nextBlocks[uKey].needsEditByMap[mapName] = Boolean(node.needsEdit);
+                nextBlocks[uKey].needsEdit = Object.values(nextBlocks[uKey].needsEditByMap).some(Boolean);
+                if (node.globalDef) nextBlocks[uKey].globalDef = node.globalDef;
+                if (node.globalNotes) nextBlocks[uKey].globalNotes = node.globalNotes;
+              }
+
+              nextBlocks[uKey].mapSections[mapName] = {
+                def: node.localDef || '',
+                notes: node.localNotes || ''
+              };
+            });
+
+            // 2. Collect Alive Anchors -> Universe Anchors
+            const aliveKeys = computeAliveAnchorKeysInDoc(doc);
+            aliveKeys.forEach((aKey) => {
+              const anchor = doc.popupDictionary[aKey];
+              if (!anchor) return;
+              if (!nextAnchors[aKey]) {
+                nextAnchors[aKey] = {
+                  term: aKey,
+                  content: anchor.content || '',
+                  originMap: anchor.originMap || mapName,
+                  originMaps: [mapName],
+                  notePath: anchor.notePath || (prevU.anchors && prevU.anchors[aKey] && prevU.anchors[aKey].notePath) || null
+                };
+              } else {
+                if (!nextAnchors[aKey].originMaps.includes(mapName)) {
+                  nextAnchors[aKey].originMaps.push(mapName);
+                }
+                if (anchor.content && !nextAnchors[aKey].content) {
+                  nextAnchors[aKey].content = anchor.content;
+                }
+                if (anchor.notePath && !nextAnchors[aKey].notePath) {
+                  nextAnchors[aKey].notePath = anchor.notePath;
+                }
+              }
+            });
+
+            // 3. Collect Edges -> Universe Edges
+            (doc.edges || []).forEach((edge) => {
+              const fromN = doc.nodes[edge.fromNodeId];
+              const toN = doc.nodes[edge.toNodeId];
+              if (!fromN || !toN) return;
+              const fromKey = fromN.universeBlockKey || stripMarkup(fromN.title).trim();
+              const toKey = toN.universeBlockKey || stripMarkup(toN.title).trim();
+              nextEdges.push({
+                id: `${mapName}_${edge.id}`,
+                originMap: mapName,
+                fromKey,
+                toKey,
+                type: edge.type || 'uni'
+              });
+            });
+
+            // 4. Collect Subgroups -> Universe Subgroups (Requirements 3.1, 3.2, 3.3)
+            (doc.subgroups || []).forEach((sg, idx) => {
+              const sgName = (sg.name || '').trim();
+              if (!sgName) return;
+              const blockKeys = (sg.nodeIds || [])
+                .map((nid) => doc.nodes[nid])
+                .filter(Boolean)
+                .map((n) => n.universeBlockKey || stripMarkup(n.title).trim())
+                .filter(Boolean);
+              if (blockKeys.length === 0) return;
+
+              if (!nextSubgroups[sgName]) {
+                nextSubgroups[sgName] = {
+                  name: sgName,
+                  color: sg.color || pickSubgroupColor(Object.keys(nextSubgroups).length + idx),
+                  mapNodeKeys: {
+                    [mapName]: Array.from(new Set(blockKeys))
+                  }
+                };
+              } else {
+                nextSubgroups[sgName].mapNodeKeys[mapName] = Array.from(
+                  new Set([...(nextSubgroups[sgName].mapNodeKeys[mapName] || []), ...blockKeys])
+                );
+              }
+            });
+
+            // 5. Collect Problems -> Universe Problems
+            (doc.problems || []).forEach((prob) => {
+              const uProbName = `[${mapName}]${prob.name}`;
+              nextProblems[uProbName] = {
+                ...prob,
+                id: `${mapName}_${prob.id}`,
+                rawId: prob.id,
+                name: uProbName,
+                rawName: prob.name,
+                originMap: mapName
+              };
+            });
+          }
+
+          // Preserve prior Universe entries belonging to failed/corrupt reads instead of treating them as deleted
+          if (failedMaps.size > 0) {
+            Object.entries(prevU.blocks || {}).forEach(([uKey, prevBlk]) => {
+              if (!prevBlk) return;
+              const orig = Array.isArray(prevBlk.originMaps) ? prevBlk.originMaps : [];
+              const fromFailed = orig.filter((m) => failedMaps.has(m));
+              if (fromFailed.length === 0) return;
+              if (!nextBlocks[uKey]) {
+                nextBlocks[uKey] = JSON.parse(JSON.stringify(prevBlk));
+              } else {
+                fromFailed.forEach((fm) => {
+                  if (!nextBlocks[uKey].originMaps.includes(fm)) nextBlocks[uKey].originMaps.push(fm);
+                  if (prevBlk.mapSections && prevBlk.mapSections[fm]) {
+                    nextBlocks[uKey].mapSections[fm] = prevBlk.mapSections[fm];
+                  }
+                });
+              }
+            });
+            Object.entries(prevU.anchors || {}).forEach(([aKey, prevAnc]) => {
+              if (!prevAnc) return;
+              const orig = Array.isArray(prevAnc.originMaps) ? prevAnc.originMaps : prevAnc.originMap ? [prevAnc.originMap] : [];
+              if (orig.some((m) => failedMaps.has(m)) && !nextAnchors[aKey]) {
+                nextAnchors[aKey] = JSON.parse(JSON.stringify(prevAnc));
+              }
+            });
+            (prevU.edges || []).forEach((pe) => {
+              if (pe && failedMaps.has(pe.originMap)) nextEdges.push(pe);
+            });
+            Object.entries(prevU.subgroups || {}).forEach(([sgName, prevSg]) => {
+              if (!prevSg || !prevSg.mapNodeKeys) return;
+              failedMaps.forEach((fm) => {
+                if (prevSg.mapNodeKeys[fm]) {
+                  if (!nextSubgroups[sgName]) {
+                    nextSubgroups[sgName] = { name: sgName, color: prevSg.color, mapNodeKeys: {} };
+                  }
+                  nextSubgroups[sgName].mapNodeKeys[fm] = prevSg.mapNodeKeys[fm];
+                }
+              });
+            });
+            Object.entries(prevU.problems || {}).forEach(([pk, pp]) => {
+              if (pp && failedMaps.has(pp.originMap) && !nextProblems[pk]) {
+                nextProblems[pk] = pp;
+              }
+            });
+          }
+
+          if (this._reconcilePendingRerun) continue;
+
+          const nextUniverse = {
+            blocks: nextBlocks,
+            anchors: nextAnchors,
+            edges: nextEdges,
+            subgroups: nextSubgroups,
+            problems: nextProblems
+          };
+          this.store.universe = nextUniverse;
+          const nextJson = JSON.stringify(nextUniverse);
+          if (nextJson !== this._lastSavedUniverseJson) {
+            await this.saveData(this.store);
+            this._lastSavedUniverseJson = nextJson;
+          }
+        } while (this._reconcilePendingRerun);
+      } catch (e) {
+      } finally {
+        this._reconcileInFlight = null;
       }
+    })();
 
-      this.store.universe = {
-        blocks: nextBlocks,
-        anchors: nextAnchors,
-        edges: nextEdges,
-        subgroups: nextSubgroups,
-        problems: nextProblems
-      };
-      await this.saveData(this.store);
-    } catch (e) {}
+    this._reconcileInFlight = run;
+    return run;
   }
 
   /**
    * Mirror an Independent Mindmap into the Mindmap Universe (including Subgroups per Req 3.1–3.3!)
    */
-  async mirrorMindmapToUniverse(doc, file = null) {
+  async mirrorMindmapToUniverse(doc, file = null, opts = {}) {
     if (!doc || doc.isUniverse) return;
+    const readOnlyOpen = Boolean(opts && opts.readOnlyOpen);
+    const prevUniverseJson = readOnlyOpen ? JSON.stringify(this.store.universe) : null;
     const mapName = file ? file.basename : doc.mapName || 'Mindmap';
     doc.mapName = mapName;
     const u = this.store.universe;
@@ -15587,6 +16876,14 @@ class LogicMindMapPlugin extends Plugin {
         originMap: mapName
       };
     });
+
+    if (readOnlyOpen) {
+      if (JSON.stringify(this.store.universe) !== prevUniverseJson) {
+        await this.saveData(this.store);
+      }
+      this.refreshOpenUniverseViews();
+      return;
+    }
 
     await this.saveData(this.store);
     await this.propagateGlobalChangesToIndependentFiles(u, mapName);
@@ -16251,6 +17548,7 @@ class LogicMindMapPlugin extends Plugin {
 
         if (modified) {
           pruneOrphanedAnchorsInDoc(doc);
+          this.invalidateReconcileCache(file.path);
           await this.app.vault.modify(file, JSON.stringify(doc, null, 2));
         }
       } catch (e) {}
@@ -16260,13 +17558,13 @@ class LogicMindMapPlugin extends Plugin {
     this.refreshOpenIndependentViews(null);
   }
 
-  async updateSpecificMapSectionFromUniverse(blockKey, targetMapName, secData) {
+  async updateSpecificMapSectionFromUniverse(blockKey, targetMapName, secData, skipMapName = null) {
     const u = this.store.universe;
     if (u.blocks[blockKey]) {
       if (!u.blocks[blockKey].mapSections) u.blocks[blockKey].mapSections = {};
       u.blocks[blockKey].mapSections[targetMapName] = secData;
       await this.saveData(this.store);
-      await this.propagateGlobalChangesToIndependentFiles(u, null);
+      await this.propagateGlobalChangesToIndependentFiles(u, skipMapName);
     }
   }
 
@@ -16317,6 +17615,7 @@ class LogicMindMapPlugin extends Plugin {
         });
 
         if (modified) {
+          this.invalidateReconcileCache(file.path);
           await this.app.vault.modify(file, JSON.stringify(doc, null, 2));
         }
       } catch (e) {}
