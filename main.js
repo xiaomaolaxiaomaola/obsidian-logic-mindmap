@@ -6172,7 +6172,7 @@ class LogicMindMapView extends TextFileView {
     return Boolean(this.problemsPaneOpen && !wikiFull);
   }
 
-  captureProblemsListScrollState() {
+  captureProblemsListScrollState(excludeProbId = null) {
     const listEl = this.problemsPaneEl ? this.problemsPaneEl.querySelector('.lmm-panel-list') : null;
     if (!listEl) return null;
     const scrollTop = listEl.scrollTop || 0;
@@ -6185,7 +6185,7 @@ class LogicMindMapView extends TextFileView {
     let firstVisibleRelTop = 0;
     cards.forEach((cardEl) => {
       const pid = cardEl.getAttribute('data-problem-id');
-      if (!pid) return;
+      if (!pid || pid === excludeProbId) return;
       const r = cardEl.getBoundingClientRect();
       const isVis = r.bottom > listRect.top + 8 && r.top < listRect.bottom - 8;
       if (isVis) {
@@ -6557,10 +6557,7 @@ class LogicMindMapView extends TextFileView {
     }
 
     if (prob) {
-      const autoTags = new Set(prob.tags || []);
-      extractUsedAnchorKeys(prob.question).forEach((t) => autoTags.add(t));
-      extractUsedAnchorKeys(prob.solution).forEach((t) => autoTags.add(t));
-      prob.tags = Array.from(autoTags);
+      if (!Array.isArray(prob.tags)) prob.tags = [];
 
       if (wasUniverseDraft) {
         const targetPath = prob._universeTargetPath || this.getDefaultUniverseTargetLmmPath(this.problemsFilterNodeId);
@@ -12087,15 +12084,23 @@ class LogicMindMapView extends TextFileView {
       this.problemsPaneEl.style.width = '';
     }
     if (!this._problemCardHeightCache) this._problemCardHeightCache = new Map();
+    const visibleProblems = this.getVisibleProblemsList();
+    const totalCount = (this.doc.problems || []).length;
+    const isFiltered = Boolean(this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]);
+    const visibleIdSet = new Set(visibleProblems.map((p) => p.id));
+
     const customScrollRestore = this._pendingProblemsScrollRestore || null;
     this._pendingProblemsScrollRestore = null;
+    const hasValidCustomAnchor = Boolean(
+      customScrollRestore && customScrollRestore.anchorProblemId && visibleIdSet.has(customScrollRestore.anchorProblemId)
+    );
     const prevListEl = this.problemsPaneEl.querySelector('.lmm-panel-list');
     const prevScrollTop = customScrollRestore ? (customScrollRestore.scrollTop || 0) : (prevListEl ? prevListEl.scrollTop : 0);
 
-    // Capture rendered browse heights AND an exact visible anchor card (ID + visual offset from viewport top)
-    // so full re-renders restore the exact reading position even on 100+ lazy-loaded problem lists
-    let anchorProblemId = customScrollRestore ? (customScrollRestore.anchorProblemId || null) : null;
-    let anchorRelTop = customScrollRestore ? (customScrollRestore.anchorRelTop || 0) : 0;
+    // Capture rendered browse heights AND an exact visible surviving anchor card (ID + visual offset from viewport top)
+    // so full re-renders restore the exact reading position even after deletions on 100+ lazy-loaded problem lists
+    let anchorProblemId = hasValidCustomAnchor ? customScrollRestore.anchorProblemId : null;
+    let anchorRelTop = hasValidCustomAnchor ? (customScrollRestore.anchorRelTop || 0) : 0;
     if (prevListEl) {
       const prevListRect = prevListEl.getBoundingClientRect();
       const prevCards = prevListEl.querySelectorAll('.lmm-accordion-card[data-problem-id]');
@@ -12104,7 +12109,7 @@ class LogicMindMapView extends TextFileView {
       const preferredId = this.editingProblemId || this.selectedProblemId;
       prevCards.forEach((cardEl) => {
         const pid = cardEl.getAttribute('data-problem-id');
-        if (!pid) return;
+        if (!pid || !visibleIdSet.has(pid)) return;
         if (
           cardEl.dataset.lmmLazyPending !== '1' &&
           !cardEl.classList.contains('is-editing-problem') &&
@@ -12113,7 +12118,7 @@ class LogicMindMapView extends TextFileView {
         ) {
           this._problemCardHeightCache.set(pid, cardEl.offsetHeight);
         }
-        if (!customScrollRestore) {
+        if (!hasValidCustomAnchor) {
           const r = cardEl.getBoundingClientRect();
           const isVis = r.bottom > prevListRect.top + 8 && r.top < prevListRect.bottom - 8;
           if (isVis) {
@@ -12128,7 +12133,7 @@ class LogicMindMapView extends TextFileView {
           }
         }
       });
-      if (!customScrollRestore && !anchorProblemId && firstVisibleId) {
+      if (!hasValidCustomAnchor && !anchorProblemId && firstVisibleId) {
         anchorProblemId = firstVisibleId;
         anchorRelTop = firstVisibleRelTop;
       }
@@ -12154,10 +12159,7 @@ class LogicMindMapView extends TextFileView {
       this.problemsPaneWidth = newW;
     });
 
-    const visibleProblems = this.getVisibleProblemsList();
-    const totalCount = (this.doc.problems || []).length;
-    const isFiltered = Boolean(this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]);
-    if (visibleProblems.length > 0 && !visibleProblems.some((p) => p.id === this.selectedProblemId)) {
+    if (visibleProblems.length > 0 && !visibleIdSet.has(this.selectedProblemId)) {
       this.selectedProblemId = visibleProblems[0].id;
     } else if (visibleProblems.length === 0) {
       this.selectedProblemId = null;
@@ -12844,6 +12846,11 @@ class LogicMindMapView extends TextFileView {
 
       const delBtn = this.createIconBtn(ICONS.trash, 'Delete Problem', () => {
         this.guardUniverseEdit(() => {
+          const visBefore = this.getVisibleProblemsList();
+          const delIdx = visBefore.findIndex((p) => p.id === prob.id);
+          const nextProb = (delIdx >= 0 && (visBefore[delIdx + 1] || visBefore[delIdx - 1])) || null;
+          const survivingScroll = this.captureProblemsListScrollState(prob.id);
+
           if (this.isUniverseView) {
             this.universeStagedOps.push({
               type: 'delete-problem',
@@ -12854,8 +12861,49 @@ class LogicMindMapView extends TextFileView {
             });
           }
           this.doc.problems = (this.doc.problems || []).filter((p) => p.id !== prob.id);
+          if (this.expandedProblemIds) this.expandedProblemIds.delete(prob.id);
+          if (this.problemShowTexSearchIds) this.problemShowTexSearchIds.delete(prob.id);
+          if (this._problemCardHeightCache) this._problemCardHeightCache.delete(prob.id);
+          if (this._problemPreviewTimers) {
+            for (const k of Array.from(this._problemPreviewTimers.keys())) {
+              if (String(k).startsWith(`${prob.id}:`)) {
+                clearTimeout(this._problemPreviewTimers.get(k));
+                this._problemPreviewTimers.delete(k);
+              }
+            }
+          }
+          if (this.editingProblemId === prob.id) {
+            this.editingProblemId = null;
+            this.pendingProblemFocusRole = null;
+          }
+          if (this._recentBlankProblemCreation && this._recentBlankProblemCreation.problemId === prob.id) {
+            this._recentBlankProblemCreation = null;
+          }
+          const wasSecondary = this.secondaryCascadeProblemId === prob.id;
+          if (wasSecondary) this.secondaryCascadeProblemId = null;
+
+          this.selectedProblemId = nextProb ? nextProb.id : null;
+          this.focusedProblemId = this.selectedProblemId;
           this.persistChanges(true);
-          this.renderAll();
+
+          const visAfter = this.getVisibleProblemsList();
+          if (!forceExpanded && !this.problemLinkageActive && this.problemsPaneEl && card.isConnected && visAfter.length > 0) {
+            card.remove();
+            const countEl = this.problemsPaneEl.querySelector('.lmm-panel-count');
+            if (countEl) {
+              const totalAfter = (this.doc.problems || []).length;
+              const isFilt = Boolean(this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]);
+              countEl.textContent = isFilt ? `(${visAfter.length}/${totalAfter})` : `(${totalAfter})`;
+            }
+            this.problemsPaneEl.querySelectorAll('.lmm-accordion-card[data-problem-id]').forEach((el) => {
+              el.classList.toggle('is-selected-problem', el.getAttribute('data-problem-id') === this.selectedProblemId);
+            });
+            this.refreshNodeUnreviewedBadgesInPlace();
+            if (wasSecondary) this.renderSecondaryProblemPane();
+          } else {
+            this._pendingProblemsScrollRestore = survivingScroll;
+            this.renderAll();
+          }
         });
       });
       delBtn.style.width = '22px';
