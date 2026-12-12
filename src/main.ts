@@ -4126,6 +4126,7 @@ class LogicMindMapView extends TextFileView {
     this.setupTextSelectionListener();
     this.setupShiftKeySpotlightSuppression();
     this.setupPopupOutsideClickDismiss();
+    this.setupAutocompleteDismissAndSync();
   }
 
   onClose() {
@@ -4287,6 +4288,7 @@ class LogicMindMapView extends TextFileView {
         }
         const doc = this.rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
         const hadOverlayAtDown =
+          this._autocompleteDismissedEvent === ev ||
           Boolean(this.activeContextMenuEl && this.activeContextMenuEl.isConnected) ||
           Boolean(this.autocompleteEl && this.autocompleteEl.style.display !== 'none') ||
           Boolean(this.selectionPopoverEl && this.selectionPopoverEl.style.display !== 'none') ||
@@ -4343,6 +4345,207 @@ class LogicMindMapView extends TextFileView {
       },
       true
     );
+  }
+
+  hideAutocomplete() {
+    if (this.autocompleteEl) {
+      this.autocompleteEl.style.display = 'none';
+    }
+    this._activeAutocompleteTarget = null;
+  }
+
+  resolveAutocompletePlacement(inputEl, explicitPlacement) {
+    if (explicitPlacement === 'below' || explicitPlacement === 'right') {
+      return explicitPlacement;
+    }
+    if (inputEl && inputEl.closest && inputEl.closest('.lmm-problem-pane, .lmm-modal-card')) {
+      return 'below';
+    }
+    return 'right';
+  }
+
+  positionAutocompleteEl(inputEl, placement) {
+    if (!this.autocompleteEl || this.autocompleteEl.style.display === 'none') return;
+    if (!inputEl || !inputEl.isConnected) {
+      this.hideAutocomplete();
+      return;
+    }
+
+    const doc = (this.rootEl && this.rootEl.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+    const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+    if (!win) return;
+
+    const resolvedPlacement = this.resolveAutocompletePlacement(inputEl, placement);
+    const rect = inputEl.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      this.hideAutocomplete();
+      return;
+    }
+
+    const clipContainer =
+      resolvedPlacement === 'below'
+        ? inputEl.closest && inputEl.closest('.lmm-panel-list')
+        : inputEl.closest && inputEl.closest('.lmm-canvas-viewport');
+    if (clipContainer) {
+      const cRect = clipContainer.getBoundingClientRect();
+      if (
+        rect.bottom <= cRect.top ||
+        rect.top >= cRect.bottom ||
+        rect.right <= cRect.left ||
+        rect.left >= cRect.right
+      ) {
+        this.hideAutocomplete();
+        return;
+      }
+    }
+
+    const listEls = this.autocompleteEl.querySelectorAll('.lmm-autocomplete-list');
+    listEls.forEach((el) => {
+      el.style.maxHeight = '';
+    });
+    const previewEls = this.autocompleteEl.querySelectorAll('.lmm-autocomplete-preview');
+    previewEls.forEach((el) => {
+      el.style.maxHeight = '';
+    });
+
+    const acRect = this.autocompleteEl.getBoundingClientRect();
+    const acWidth = Math.ceil(acRect.width) || 260;
+    const acHeight = Math.ceil(acRect.height) || 220;
+
+    const margin = 8;
+    const gap = resolvedPlacement === 'right' ? 8 : 4;
+    const minUsableHeight = 90;
+
+    let left = margin;
+    let top = margin;
+    let listMaxH = null;
+    let previewMaxH = 260;
+
+    if (resolvedPlacement === 'right') {
+      const rightLeft = rect.right + gap;
+      const leftFlip = rect.left - gap - acWidth;
+      if (rightLeft + acWidth <= win.innerWidth - margin) {
+        left = rightLeft;
+      } else if (leftFlip >= margin) {
+        left = leftFlip;
+      } else {
+        left = Math.max(margin, Math.min(win.innerWidth - acWidth - margin, rightLeft));
+      }
+
+      const availH = Math.max(120, win.innerHeight - margin * 2);
+      const effH = Math.min(acHeight, availH);
+      top = Math.max(margin, Math.min(win.innerHeight - effH - margin, rect.top));
+      if (acHeight > availH) {
+        listMaxH = Math.floor(availH);
+      }
+      previewMaxH = Math.min(260, Math.max(120, Math.floor(win.innerHeight - top - margin)));
+    } else {
+      left = Math.max(margin, Math.min(win.innerWidth - acWidth - margin, rect.left));
+      const belowTop = rect.bottom + gap;
+      const availBelow = win.innerHeight - margin - belowTop;
+      const availAbove = rect.top - margin - gap;
+
+      if (availBelow >= acHeight) {
+        top = belowTop;
+        previewMaxH = Math.min(260, Math.max(minUsableHeight, Math.floor(availBelow)));
+      } else if (availBelow >= minUsableHeight) {
+        top = belowTop;
+        listMaxH = Math.floor(availBelow);
+        previewMaxH = Math.min(260, Math.floor(availBelow));
+      } else if (availAbove >= minUsableHeight) {
+        const capH = Math.min(acHeight, Math.floor(availAbove));
+        top = Math.max(margin, rect.top - gap - capH);
+        if (acHeight > availAbove) {
+          listMaxH = capH;
+        }
+        previewMaxH = Math.min(260, Math.floor(availAbove));
+      } else {
+        const capH = Math.max(minUsableHeight, Math.floor(win.innerHeight - margin * 2));
+        top = Math.max(margin, win.innerHeight - Math.min(acHeight, capH) - margin);
+        if (acHeight > capH) {
+          listMaxH = capH;
+        }
+        previewMaxH = Math.min(260, Math.max(minUsableHeight, Math.floor(win.innerHeight - top - margin)));
+      }
+    }
+
+    if (listMaxH !== null) {
+      listEls.forEach((el) => {
+        el.style.maxHeight = `${listMaxH}px`;
+      });
+    }
+    previewEls.forEach((el) => {
+      el.style.maxHeight = `${previewMaxH}px`;
+    });
+
+    this.autocompleteEl.style.left = `${Math.round(left)}px`;
+    this.autocompleteEl.style.top = `${Math.round(top)}px`;
+    this._activeAutocompleteTarget = { inputEl, placement: resolvedPlacement };
+  }
+
+  setupAutocompleteDismissAndSync() {
+    if (!this.rootEl) return;
+    const doc = this.rootEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const win = (doc && doc.defaultView) || (typeof window !== 'undefined' ? window : null);
+
+    if (doc) {
+      this.registerDomEvent(
+        doc,
+        'pointerdown',
+        (ev) => {
+          const target = ev && ev.target;
+          let dismissedAny = false;
+
+          if (this.autocompleteEl && this.autocompleteEl.style.display !== 'none') {
+            if (!target || !this.autocompleteEl.contains(target)) {
+              this.hideAutocomplete();
+              dismissedAny = true;
+            }
+          }
+
+          if (this.rootEl && this.rootEl.querySelectorAll) {
+            const openTagAcs = this.rootEl.querySelectorAll('.lmm-qp-tag-ac');
+            openTagAcs.forEach((tagAcEl) => {
+              if (tagAcEl.style.display !== 'none') {
+                if (!target || !tagAcEl.contains(target)) {
+                  tagAcEl.style.display = 'none';
+                  dismissedAny = true;
+                }
+              }
+            });
+          }
+
+          if (dismissedAny) {
+            this._autocompleteDismissedEvent = ev;
+          }
+        },
+        true
+      );
+    }
+
+    this.registerDomEvent(
+      this.rootEl,
+      'scroll',
+      (ev) => {
+        if (!this.autocompleteEl || this.autocompleteEl.style.display === 'none') return;
+        const active = this._activeAutocompleteTarget;
+        if (!active || !active.inputEl) return;
+        if (ev && ev.target) {
+          if (this.autocompleteEl.contains(ev.target) || ev.target === active.inputEl) return;
+        }
+        this.positionAutocompleteEl(active.inputEl, active.placement);
+      },
+      true
+    );
+
+    if (win) {
+      this.registerDomEvent(win, 'resize', () => {
+        if (!this.autocompleteEl || this.autocompleteEl.style.display === 'none') return;
+        const active = this._activeAutocompleteTarget;
+        if (!active || !active.inputEl) return;
+        this.positionAutocompleteEl(active.inputEl, active.placement);
+      });
+    }
   }
 
   scheduleStageTransform() {
@@ -4519,6 +4722,17 @@ class LogicMindMapView extends TextFileView {
       const gridStep = 22 * this.zoom;
       this.viewportEl.style.backgroundSize = `${gridStep}px ${gridStep}px`;
       this.viewportEl.style.backgroundPosition = `${this.panX}px ${this.panY}px`;
+    }
+    if (
+      this.autocompleteEl &&
+      this.autocompleteEl.style.display !== 'none' &&
+      this._activeAutocompleteTarget &&
+      this._activeAutocompleteTarget.placement === 'right'
+    ) {
+      this.positionAutocompleteEl(
+        this._activeAutocompleteTarget.inputEl,
+        this._activeAutocompleteTarget.placement
+      );
     }
   }
 
@@ -8527,14 +8741,10 @@ class LogicMindMapView extends TextFileView {
       const uSubgroups = Object.values(this.plugin.universe.subgroups || {});
       const matches = uSubgroups.filter((uSg) => !q || uSg.name.toLowerCase().includes(q));
       if (matches.length === 0) {
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
         return;
       }
 
-      const rect = inputEl.getBoundingClientRect();
-      this.autocompleteEl.style.display = 'flex';
-      this.autocompleteEl.style.left = `${Math.min(window.innerWidth - 260, Math.max(10, rect.left))}px`;
-      this.autocompleteEl.style.top = `${Math.min(window.innerHeight - 230, rect.bottom + 4)}px`;
       this.autocompleteEl.innerHTML = '';
 
       const list = document.createElement('div');
@@ -8564,7 +8774,7 @@ class LogicMindMapView extends TextFileView {
           ev.preventDefault();
           ev.stopPropagation();
           inputEl.value = uSg.name;
-          this.autocompleteEl.style.display = 'none';
+          this.hideAutocomplete();
           if (typeof onSelectSubgroupName === 'function') {
             onSelectSubgroupName(uSg.name);
           }
@@ -8573,13 +8783,19 @@ class LogicMindMapView extends TextFileView {
       });
 
       this.autocompleteEl.appendChild(list);
+      this.autocompleteEl.style.display = 'flex';
+      this.positionAutocompleteEl(inputEl, this.resolveAutocompletePlacement(inputEl));
     };
 
     inputEl.addEventListener('input', showSuggestions);
     inputEl.addEventListener('focus', showSuggestions);
     inputEl.addEventListener('blur', () => {
       setTimeout(() => {
-        if (this.autocompleteEl) this.autocompleteEl.style.display = 'none';
+        const activeEl = document.activeElement;
+        if (activeEl && this.autocompleteEl && this.autocompleteEl.contains(activeEl)) return;
+        if (this._activeAutocompleteTarget && this._activeAutocompleteTarget.inputEl === inputEl) {
+          this.hideAutocomplete();
+        }
       }, 160);
     });
   }
@@ -9357,6 +9573,7 @@ class LogicMindMapView extends TextFileView {
         this.attachDualAutocomplete(inp, {
           isTitleInput: true,
           nodeId: node.id,
+          placement: 'right',
           onCommitText: (val) => {
             node.title = stripMarkup(val);
           }
@@ -10209,6 +10426,7 @@ class LogicMindMapView extends TextFileView {
         this.attachDualAutocomplete(ta, {
           isTitleInput: false,
           nodeId: node.id,
+          placement: 'right',
           onCommitText: (val) => {
             adjustHeight();
             onUpdate(val, { debounced: false });
@@ -10713,6 +10931,7 @@ class LogicMindMapView extends TextFileView {
     let anchorMatches = [];
     let problemMatches = [];
     let tokenInfo = null;
+    const placement = this.resolveAutocompletePlacement(inputEl, options && options.placement);
 
     const extractToken = () => {
       const pos = inputEl.selectionStart || 0;
@@ -10727,14 +10946,10 @@ class LogicMindMapView extends TextFileView {
 
     const renderTables = () => {
       if (blockMatches.length === 0 && anchorMatches.length === 0 && problemMatches.length === 0) {
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
         return;
       }
 
-      const rect = inputEl.getBoundingClientRect();
-      this.autocompleteEl.style.display = 'flex';
-      this.autocompleteEl.style.left = `${Math.min(window.innerWidth - 520, Math.max(10, rect.left))}px`;
-      this.autocompleteEl.style.top = `${Math.min(window.innerHeight - 250, rect.bottom + 4)}px`;
       this.autocompleteEl.innerHTML = '';
 
       const tablesWrap = document.createElement('div');
@@ -10795,6 +11010,9 @@ class LogicMindMapView extends TextFileView {
             activeTable = 'block';
             activeIdx = idx;
             updatePreview('block', bItem);
+            if (this.autocompleteEl.style.display !== 'none' && this._activeAutocompleteTarget && this._activeAutocompleteTarget.inputEl === inputEl) {
+              this.positionAutocompleteEl(inputEl, placement);
+            }
           });
           row.addEventListener('mousedown', (ev) => {
             ev.preventDefault();
@@ -10823,6 +11041,9 @@ class LogicMindMapView extends TextFileView {
             activeTable = 'anchor';
             activeIdx = idx;
             updatePreview('anchor', aItem);
+            if (this.autocompleteEl.style.display !== 'none' && this._activeAutocompleteTarget && this._activeAutocompleteTarget.inputEl === inputEl) {
+              this.positionAutocompleteEl(inputEl, placement);
+            }
           });
           row.addEventListener('mousedown', (ev) => {
             ev.preventDefault();
@@ -10851,6 +11072,9 @@ class LogicMindMapView extends TextFileView {
             activeTable = 'problem';
             activeIdx = idx;
             updatePreview('problem', pItem);
+            if (this.autocompleteEl.style.display !== 'none' && this._activeAutocompleteTarget && this._activeAutocompleteTarget.inputEl === inputEl) {
+              this.positionAutocompleteEl(inputEl, placement);
+            }
           });
           row.addEventListener('mousedown', (ev) => {
             ev.preventDefault();
@@ -10869,6 +11093,8 @@ class LogicMindMapView extends TextFileView {
       }
 
       this.autocompleteEl.append(tablesWrap, previewEl);
+      this.autocompleteEl.style.display = 'flex';
+      this.positionAutocompleteEl(inputEl, placement);
     };
 
     const commitSelection = (type, item) => {
@@ -10877,7 +11103,7 @@ class LogicMindMapView extends TextFileView {
 
       if (type === 'block' && options.nodeId) {
         this.invokeUniverseTitleBlockIntoNode(options.nodeId, item);
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
         return;
       }
 
@@ -10903,7 +11129,7 @@ class LogicMindMapView extends TextFileView {
             node.globalDef = item.content || '';
             this.editingNodeTitleId = null;
             this.persistChanges(true);
-            this.autocompleteEl.style.display = 'none';
+            this.hideAutocomplete();
             this.renderAll();
           }
           return;
@@ -10924,7 +11150,7 @@ class LogicMindMapView extends TextFileView {
           inputEl.setSelectionRange(newCursorPos, newCursorPos);
         }
         options.onCommitText(inputEl.value);
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
         return;
       }
 
@@ -10934,14 +11160,14 @@ class LogicMindMapView extends TextFileView {
         const token = `[[prob:${item.name}]]`;
         inputEl.value = before + token + after;
         options.onCommitText(inputEl.value);
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
       }
     };
 
     inputEl.addEventListener('input', () => {
       tokenInfo = extractToken();
       if (!tokenInfo) {
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
         return;
       }
       const q = tokenInfo.word;
@@ -10989,7 +11215,14 @@ class LogicMindMapView extends TextFileView {
         ev.preventDefault();
         commitSelection(activeTable, pool[activeIdx]);
       } else if (ev.key === 'Escape') {
-        this.autocompleteEl.style.display = 'none';
+        this.hideAutocomplete();
+      }
+    });
+
+    inputEl.addEventListener('blur', (ev) => {
+      if (ev && ev.relatedTarget && this.autocompleteEl && this.autocompleteEl.contains(ev.relatedTarget)) return;
+      if (this._activeAutocompleteTarget && this._activeAutocompleteTarget.inputEl === inputEl && ev && ev.relatedTarget) {
+        this.hideAutocomplete();
       }
     });
   }
@@ -13339,6 +13572,7 @@ class LogicMindMapView extends TextFileView {
       });
       this.attachDualAutocomplete(qTa, {
         isTitleInput: false,
+        placement: 'below',
         onCommitText: (val) => {
           prob.question = val;
           qTa._lmmAutoResize();
@@ -13420,6 +13654,7 @@ class LogicMindMapView extends TextFileView {
       });
       this.attachDualAutocomplete(sTa, {
         isTitleInput: false,
+        placement: 'below',
         onCommitText: (val) => {
           prob.solution = val;
           sTa._lmmAutoResize();

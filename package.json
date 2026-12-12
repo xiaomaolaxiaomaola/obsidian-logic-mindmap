@@ -1,6 +1,6 @@
 {
   "name": "obsidian-logic-mindmap",
-  "version": "2.0.7",
+  "version": "2.0.8",
   "description": "Obsidian MindMap Plugin with XMind editing, collapsible LaTeX drawers, subgroups, evidence-to-conclusion logical arrows, textbook-style reusable Popup Boxes with VSCode/RStudio autocomplete, Wiki anchor sidebar, and recursive reading modes.",
   "main": "main.js",
   "scripts": {
