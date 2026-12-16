@@ -12148,7 +12148,7 @@ class LogicMindMapView extends TextFileView {
     const replaceFn = (str) =>
       replacePopupTokens(
         str || '',
-        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${newKey}|${newKey}]]` : tok.raw),
+        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${tok.surfaceText || newKey}|${newKey}]]` : tok.raw),
         knownKeys
       );
 
@@ -18229,11 +18229,13 @@ class LogicMindMapPlugin extends Plugin {
       delete u.anchors[oldKey];
     }
 
+    const knownKeys = new Set(Object.keys(u.anchors || {}));
+    knownKeys.add(oldKey);
     const replaceFn = (str) =>
       replacePopupTokens(
         str || '',
-        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${newKey}|${newKey}]]` : tok.raw),
-        u.anchors
+        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${tok.surfaceText || newKey}|${newKey}]]` : tok.raw),
+        knownKeys
       );
 
     const files = this.app.vault.getFiles().filter((f) => f.extension === EXTENSION_LMM);
@@ -18618,11 +18620,13 @@ class LogicMindMapPlugin extends Plugin {
         }
 
         for (const [oldA, newA] of renamedAnchorsMap.entries()) {
+          const knownSet = new Set(Object.keys(doc.popupDictionary || {}));
+          knownSet.add(oldA);
           const repFn = (str) =>
             replacePopupTokens(
               str || '',
-              (tok) => (tok.canonicalKey === oldA ? `[[popup:${newA}|${newA}]]` : tok.raw),
-              doc.popupDictionary
+              (tok) => (tok.canonicalKey === oldA ? `[[popup:${tok.surfaceText || newA}|${newA}]]` : tok.raw),
+              knownSet
             );
 
           if (doc.popupDictionary && doc.popupDictionary[oldA]) {
