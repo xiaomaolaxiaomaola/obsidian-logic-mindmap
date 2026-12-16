@@ -125,12 +125,284 @@ function isDefaultPlaceholderTitle(title) {
   return t === 'Central Topic' || /^Topic(\s+\d+)?$/i.test(t) || t === 'Universe Root';
 }
 
+function isEscapedAt(str, idx) {
+  let bs = 0;
+  for (let i = idx - 1; i >= 0 && str[i] === '\\'; i--) bs++;
+  return bs % 2 === 1;
+}
+
+function findMathSpanEnd(str, startIdx) {
+  if (!str || startIdx < 0 || startIdx >= str.length) return -1;
+  if (str[startIdx] === '$') {
+    if (isEscapedAt(str, startIdx)) return -1;
+    const isDouble = str.startsWith('$$', startIdx);
+    let i = startIdx + (isDouble ? 2 : 1);
+    while (i < str.length) {
+      if (str[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (isDouble) {
+        if (str.startsWith('$$', i)) return i + 2;
+      } else if (str[i] === '$') {
+        return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+  if (str.startsWith('\\(', startIdx) && !isEscapedAt(str, startIdx)) {
+    let i = startIdx + 2;
+    while (i < str.length) {
+      if (str.startsWith('\\)', i) && !isEscapedAt(str, i)) return i + 2;
+      if (str[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    return -1;
+  }
+  if (str.startsWith('\\[', startIdx) && !isEscapedAt(str, startIdx)) {
+    let i = startIdx + 2;
+    while (i < str.length) {
+      if (str.startsWith('\\]', i) && !isEscapedAt(str, i)) return i + 2;
+      if (str[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      i++;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+function splitOutsideMath(str, sepChar) {
+  if (!str) return [];
+  const parts = [];
+  let start = 0;
+  let i = 0;
+  while (i < str.length) {
+    const mathEnd = findMathSpanEnd(str, i);
+    if (mathEnd > i) {
+      i = mathEnd;
+      continue;
+    }
+    if (str[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (str[i] === sepChar) {
+      parts.push(str.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  parts.push(str.slice(start));
+  return parts;
+}
+
+function findNextPopupToken(str, fromIdx = 0) {
+  if (!str || typeof str !== 'string') return null;
+  const start = str.indexOf('[[popup:', fromIdx);
+  if (start === -1) return null;
+  const bodyStart = start + 8;
+  let i = bodyStart;
+  let closeIdx = -1;
+
+  while (i < str.length) {
+    const mathEnd = findMathSpanEnd(str, i);
+    if (mathEnd > i) {
+      i = mathEnd;
+      continue;
+    }
+    if (str[i] === '\\' && i + 1 < str.length) {
+      i += 2;
+      continue;
+    }
+    if (str[i] === ']' && str[i + 1] === ']') {
+      closeIdx = i;
+      break;
+    }
+    i++;
+  }
+
+  if (closeIdx === -1) {
+    closeIdx = str.indexOf(']]', bodyStart);
+    if (closeIdx === -1) return null;
+  } else {
+    while (str[closeIdx + 2] === ']') {
+      const slice = str.slice(bodyStart, closeIdx);
+      const opens = (slice.match(/\[/g) || []).length;
+      const closes = (slice.match(/\]/g) || []).length;
+      if (opens > closes) {
+        closeIdx++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  return {
+    start,
+    end: closeIdx + 2,
+    raw: str.slice(start, closeIdx + 2),
+    body: str.slice(bodyStart, closeIdx)
+  };
+}
+
+function parsePopupTokenBody(body, knownKeys = null) {
+  if (!body) return { surfaceText: '', canonicalKey: '' };
+  const topLevelPipes = [];
+  let i = 0;
+  while (i < body.length) {
+    const mathEnd = findMathSpanEnd(body, i);
+    if (mathEnd > i) {
+      i = mathEnd;
+      continue;
+    }
+    if (body[i] === '\\' && i + 1 < body.length) {
+      i += 2;
+      continue;
+    }
+    if (body[i] === '|') {
+      topLevelPipes.push(i);
+    }
+    i++;
+  }
+
+  if (topLevelPipes.length === 0) {
+    return { surfaceText: body, canonicalKey: body };
+  }
+  if (topLevelPipes.length === 1) {
+    const p = topLevelPipes[0];
+    return { surfaceText: body.slice(0, p), canonicalKey: body.slice(p + 1) };
+  }
+
+  if (body.length % 2 === 1) {
+    const mid = (body.length - 1) >> 1;
+    if (body[mid] === '|' && body.slice(0, mid) === body.slice(mid + 1)) {
+      return { surfaceText: body.slice(0, mid), canonicalKey: body.slice(mid + 1) };
+    }
+  }
+
+  const hasKnownKey = (key) => {
+    if (!knownKeys || !key) return false;
+    const trimmed = key.trim();
+    if (!trimmed) return false;
+    if (typeof knownKeys.has === 'function') {
+      return knownKeys.has(key) || knownKeys.has(trimmed);
+    }
+    if (typeof knownKeys === 'object') {
+      return Object.prototype.hasOwnProperty.call(knownKeys, key) || Object.prototype.hasOwnProperty.call(knownKeys, trimmed);
+    }
+    return false;
+  };
+
+  if (knownKeys) {
+    for (let k = topLevelPipes.length - 1; k >= 0; k--) {
+      const p = topLevelPipes[k];
+      const left = body.slice(0, p);
+      const right = body.slice(p + 1);
+      if (left && hasKnownKey(right)) {
+        return { surfaceText: left, canonicalKey: right };
+      }
+    }
+  }
+
+  const countTopLevelPipes = (s) => {
+    let cnt = 0;
+    let idx = 0;
+    while (idx < s.length) {
+      const me = findMathSpanEnd(s, idx);
+      if (me > idx) {
+        idx = me;
+        continue;
+      }
+      if (s[idx] === '\\' && idx + 1 < s.length) {
+        idx += 2;
+        continue;
+      }
+      if (s[idx] === '|') cnt++;
+      idx++;
+    }
+    return cnt;
+  };
+
+  for (let k = topLevelPipes.length - 1; k >= 0; k--) {
+    const p = topLevelPipes[k];
+    const left = body.slice(0, p);
+    const right = body.slice(p + 1);
+    if (left && right && /^(?:\$|\\\(|\\\[|\\)/.test(right.trim()) && countTopLevelPipes(left) % 2 === 0) {
+      return { surfaceText: left, canonicalKey: right };
+    }
+  }
+
+  for (let k = topLevelPipes.length - 1; k >= 0; k--) {
+    const p = topLevelPipes[k];
+    const left = body.slice(0, p);
+    const right = body.slice(p + 1);
+    if (left && right && (right.includes(left) || countTopLevelPipes(right) % 2 === 0)) {
+      return { surfaceText: left, canonicalKey: right };
+    }
+  }
+
+  for (let k = topLevelPipes.length - 1; k >= 0; k--) {
+    const p = topLevelPipes[k];
+    const left = body.slice(0, p);
+    const right = body.slice(p + 1);
+    if (left && right) {
+      return { surfaceText: left, canonicalKey: right };
+    }
+  }
+
+  const first = topLevelPipes[0];
+  return { surfaceText: body.slice(0, first), canonicalKey: body.slice(first + 1) };
+}
+
+function replacePopupTokens(str, replacerFn, knownKeys = null) {
+  if (!str || typeof str !== 'string') return str || '';
+  let out = '';
+  let lastIdx = 0;
+  let tok;
+  while ((tok = findNextPopupToken(str, lastIdx)) !== null) {
+    if (tok.start > lastIdx) out += str.slice(lastIdx, tok.start);
+    const parsed = parsePopupTokenBody(tok.body, knownKeys);
+    out += replacerFn({ ...tok, ...parsed });
+    lastIdx = tok.end;
+  }
+  if (lastIdx < str.length) out += str.slice(lastIdx);
+  return out;
+}
+
+function splitByPopupTokens(str) {
+  if (!str || typeof str !== 'string') return [str];
+  const segs = [];
+  let lastIdx = 0;
+  let tok;
+  while ((tok = findNextPopupToken(str, lastIdx)) !== null) {
+    segs.push(str.slice(lastIdx, tok.start));
+    segs.push(tok.raw);
+    lastIdx = tok.end;
+  }
+  segs.push(str.slice(lastIdx));
+  return segs;
+}
+
+function formatObsidianBadgeLabel(term) {
+  const clean = stripMarkup(term || '').trim();
+  if (!clean) return '[[Note]]';
+  if (/[$\\]/.test(clean)) return '[[Note]]';
+  return clean.length > 24 ? `[[${clean.slice(0, 24)}…]]` : `[[${clean}]]`;
+}
+
 function splitAliases(rawTerm) {
   if (!rawTerm) return [];
-  const base = rawTerm.replace(/\([^)]*\)$/, '').trim();
-  const parts = base.split('/').map((s) => s.trim()).filter(Boolean);
+  const base = rawTerm.replace(/\([^)$\\]*\)$/, '').trim();
+  const parts = splitOutsideMath(base, '/').map((s) => s.trim()).filter(Boolean);
   const full = rawTerm.trim();
-  if (!parts.includes(full)) parts.push(full);
+  if (full && !parts.includes(full)) parts.push(full);
   return parts;
 }
 
@@ -178,19 +450,21 @@ function matchAliasScore(query, canonicalTerm) {
 
 function stripMarkup(str) {
   if (!str) return '';
-  return str
-    .replace(/\[\[popup:([^\]|]+)(?:\|[^\]]+)?\]\]/g, '$1')
+  return replacePopupTokens(str, (t) => t.surfaceText)
     .replace(/\[\[prob:([^\]]+)\]\]/g, '$1')
     .replace(/==([^=]+)==/g, '$1');
 }
 
-function extractUsedAnchorKeys(rawText) {
+function extractUsedAnchorKeys(rawText, knownKeys = null) {
   const tags = new Set();
   if (!rawText || typeof rawText !== 'string') return tags;
-  const re = /\[\[popup:([^\]|]+)(?:\|([^\]]+))?\]\]/g;
-  let m;
-  while ((m = re.exec(rawText)) !== null) {
-    tags.add((m[2] || m[1]).trim());
+  let idx = 0;
+  let tok;
+  while ((tok = findNextPopupToken(rawText, idx)) !== null) {
+    const parsed = parsePopupTokenBody(tok.body, knownKeys);
+    const key = (parsed.canonicalKey || parsed.surfaceText || '').trim();
+    if (key) tags.add(key);
+    idx = tok.end;
   }
   return tags;
 }
@@ -199,28 +473,33 @@ function computeAliveAnchorKeysInDoc(doc) {
   const alive = new Set();
   if (!doc) return alive;
 
+  const knownKeys = new Set(Object.keys(doc.popupDictionary || {}));
   Object.values(doc.nodes || {}).forEach((n) => {
     const cleanTitle = stripMarkup(n.title || '').trim();
     if (n.isTitleAnchor && cleanTitle) {
+      knownKeys.add(cleanTitle);
       alive.add(cleanTitle);
     }
-    extractUsedAnchorKeys(n.globalDef).forEach((k) => alive.add(k));
-    extractUsedAnchorKeys(n.globalNotes).forEach((k) => alive.add(k));
-    extractUsedAnchorKeys(n.localDef).forEach((k) => alive.add(k));
-    extractUsedAnchorKeys(n.localNotes).forEach((k) => alive.add(k));
+  });
+
+  Object.values(doc.nodes || {}).forEach((n) => {
+    extractUsedAnchorKeys(n.globalDef, knownKeys).forEach((k) => alive.add(k));
+    extractUsedAnchorKeys(n.globalNotes, knownKeys).forEach((k) => alive.add(k));
+    extractUsedAnchorKeys(n.localDef, knownKeys).forEach((k) => alive.add(k));
+    extractUsedAnchorKeys(n.localNotes, knownKeys).forEach((k) => alive.add(k));
     if (n.extraMapSections && typeof n.extraMapSections === 'object') {
       Object.values(n.extraMapSections).forEach((sec) => {
         if (sec) {
-          extractUsedAnchorKeys(sec.def).forEach((k) => alive.add(k));
-          extractUsedAnchorKeys(sec.notes).forEach((k) => alive.add(k));
+          extractUsedAnchorKeys(sec.def, knownKeys).forEach((k) => alive.add(k));
+          extractUsedAnchorKeys(sec.notes, knownKeys).forEach((k) => alive.add(k));
         }
       });
     }
   });
 
   (doc.problems || []).forEach((p) => {
-    extractUsedAnchorKeys(p.question).forEach((k) => alive.add(k));
-    extractUsedAnchorKeys(p.solution).forEach((k) => alive.add(k));
+    extractUsedAnchorKeys(p.question, knownKeys).forEach((k) => alive.add(k));
+    extractUsedAnchorKeys(p.solution, knownKeys).forEach((k) => alive.add(k));
   });
 
   let added = true;
@@ -229,7 +508,7 @@ function computeAliveAnchorKeysInDoc(doc) {
     for (const k of Array.from(alive)) {
       const entry = doc.popupDictionary && doc.popupDictionary[k];
       if (entry && entry.content) {
-        for (const nested of extractUsedAnchorKeys(entry.content)) {
+        for (const nested of extractUsedAnchorKeys(entry.content, knownKeys)) {
           if (!alive.has(nested)) {
             alive.add(nested);
             added = true;
@@ -506,6 +785,17 @@ function compileLatexMathToHTML(tex) {
       const fullCmd = '\\' + cmd;
       i = j;
 
+      if (
+        cmd === 'displaystyle' ||
+        cmd === 'textstyle' ||
+        cmd === 'scriptstyle' ||
+        cmd === 'scriptscriptstyle' ||
+        cmd === 'limits' ||
+        cmd === 'nolimits'
+      ) {
+        continue;
+      }
+
       if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac' || cmd === 'cfrac') {
         const arg1 = readLatexArg(s, i);
         const arg2 = readLatexArg(s, arg1.nextIdx);
@@ -721,11 +1011,168 @@ function scheduleFinishRenderMath() {
   }
 }
 
-function renderLatexInto(targetEl, latexSource, isDisplay) {
+const LATEX_DISPLAY_LIMIT_OPS = new Set([
+  'sum', 'prod', 'coprod', 'bigcup', 'bigcap', 'bigsqcup', 'bigvee', 'bigwedge',
+  'bigoplus', 'bigotimes', 'bigodot', 'biguplus',
+  'lim', 'limsup', 'liminf', 'sup', 'inf', 'max', 'min', 'det', 'Pr', 'gcd', 'injlim', 'projlim'
+]);
+
+const LATEX_TEXT_ARG_CMDS = new Set([
+  'text', 'textrm', 'textbf', 'textit', 'texttt', 'textsf', 'emph',
+  'mbox', 'hbox', 'label', 'ref', 'eqref', 'tag', 'tag*',
+  'operatorname', 'operatorname*', 'begin', 'end'
+]);
+
+function prepareLatexForNoShrink(latexSource, isDisplay, options = {}) {
+  if (!latexSource || typeof latexSource !== 'string') return latexSource;
+  const trimmedStart = latexSource.trimStart();
+  if (/^\\(?:textstyle|scriptstyle|scriptscriptstyle)(?![a-zA-Z])/.test(trimmedStart)) {
+    return latexSource;
+  }
+
+  const hasExplicitDisplayStyle = /^\\displaystyle(?![a-zA-Z])/.test(trimmedStart);
+  const isInlineMode = !isDisplay && !(options && options.isDisplayBlock);
+
+  const braceStack = [];
+  let scriptDepth = 0;
+  let textDepth = 0;
+  let out = '';
+  let i = 0;
+  const len = latexSource.length;
+
+  while (i < len) {
+    const ch = latexSource[i];
+
+    if (textDepth === 0 && (ch === '^' || ch === '_')) {
+      out += ch;
+      i++;
+      while (i < len && (latexSource[i] === ' ' || latexSource[i] === '\t')) {
+        out += latexSource[i];
+        i++;
+      }
+      if (i >= len) break;
+      if (latexSource[i] === '{') {
+        out += '{';
+        braceStack.push({ isScript: true, isText: false });
+        scriptDepth++;
+        i++;
+      } else if (latexSource[i] === '\\') {
+        const cmdStart = i;
+        let j = i + 1;
+        if (j < len && /[a-zA-Z]/.test(latexSource[j])) {
+          while (j < len && /[a-zA-Z]/.test(latexSource[j])) j++;
+          const cmd = latexSource.slice(i + 1, j);
+          if (cmd === 'frac' || cmd === 'binom') {
+            const arg1 = readLatexArg(latexSource, j);
+            const arg2 = readLatexArg(latexSource, arg1.nextIdx);
+            out += latexSource.slice(cmdStart, arg2.nextIdx);
+            i = arg2.nextIdx;
+            continue;
+          }
+        } else if (j < len) {
+          j++;
+        }
+        out += latexSource.slice(cmdStart, j);
+        i = j;
+      } else {
+        out += latexSource[i];
+        i++;
+      }
+      continue;
+    }
+
+    if (ch === '{') {
+      out += '{';
+      braceStack.push({ isScript: false, isText: false });
+      i++;
+      continue;
+    }
+
+    if (ch === '}') {
+      out += '}';
+      const popped = braceStack.pop();
+      if (popped) {
+        if (popped.isScript && scriptDepth > 0) scriptDepth--;
+        if (popped.isText && textDepth > 0) textDepth--;
+      }
+      i++;
+      continue;
+    }
+
+    if (ch === '\\') {
+      if (i + 1 >= len || !/[a-zA-Z]/.test(latexSource[i + 1])) {
+        const end = Math.min(len, i + 2);
+        out += latexSource.slice(i, end);
+        i = end;
+        continue;
+      }
+
+      let j = i + 1;
+      while (j < len && /[a-zA-Z]/.test(latexSource[j])) j++;
+      let cmd = latexSource.slice(i + 1, j);
+      if ((cmd === 'operatorname' || cmd === 'tag') && j < len && latexSource[j] === '*') {
+        cmd += '*';
+        j++;
+      }
+      i = j;
+
+      if (textDepth > 0) {
+        out += '\\' + cmd;
+        continue;
+      }
+
+      if (LATEX_TEXT_ARG_CMDS.has(cmd)) {
+        out += '\\' + cmd;
+        while (i < len && (latexSource[i] === ' ' || latexSource[i] === '\t')) {
+          out += latexSource[i];
+          i++;
+        }
+        if (i < len && latexSource[i] === '{') {
+          out += '{';
+          braceStack.push({ isScript: false, isText: true });
+          textDepth++;
+          i++;
+        }
+        continue;
+      }
+
+      if (scriptDepth === 0) {
+        if (cmd === 'frac') {
+          out += '\\dfrac';
+        } else if (cmd === 'binom') {
+          out += '\\dbinom';
+        } else if (isInlineMode && LATEX_DISPLAY_LIMIT_OPS.has(cmd)) {
+          const rest = latexSource.slice(i).trimStart();
+          if (/^\\(?:no)?limits(?![a-zA-Z])/.test(rest)) {
+            out += '\\' + cmd;
+          } else {
+            out += '\\' + cmd + '\\nolimits';
+          }
+        } else {
+          out += '\\' + cmd;
+        }
+      } else {
+        out += '\\' + cmd;
+      }
+      continue;
+    }
+
+    out += ch;
+    i++;
+  }
+
+  if (isInlineMode && !hasExplicitDisplayStyle) {
+    return '\\displaystyle ' + out;
+  }
+  return out;
+}
+
+function renderLatexInto(targetEl, latexSource, isDisplay, options = {}) {
   targetEl.className = (targetEl.className + ' ' + (isDisplay ? 'lmm-math-display' : 'lmm-math-inline')).trim();
   try {
     if (typeof renderMath === 'function' && window.MathJax && window.MathJax.tex2chtml) {
-      const m = renderMath(latexSource, isDisplay);
+      const mathSource = prepareLatexForNoShrink(latexSource, isDisplay, options);
+      const m = renderMath(mathSource, isDisplay);
       if (m && !m.querySelector('mjx-merror')) {
         targetEl.appendChild(m);
         scheduleFinishRenderMath();
@@ -740,8 +1187,8 @@ function renderInlineRichLabel(containerEl, rawText) {
   containerEl.innerHTML = '';
   if (!rawText) return;
   const clean = stripMarkup(rawText);
-  if (/(\$|\\\[|\\\(|\b_[a-zA-Z0-9{]|\^[a-zA-Z0-9{]|\\[a-zA-Z]+)/.test(clean)) {
-    renderInlineAndMathTokens(containerEl, clean, null, { ownerType: 'label', ownerId: 'label', field: 'label' });
+  if (/(\$|\\\[|\\\(|\^\{?|\^[a-zA-Z0-9]|[a-zA-Z0-9)\]}]_([a-zA-Z0-9{]|\\[a-zA-Z])|\\[a-zA-Z]+)/.test(clean)) {
+    renderInlineAndMathTokens(containerEl, clean, null, { ownerType: 'label', ownerId: 'label', field: 'label', inlineOnly: true });
   } else {
     containerEl.textContent = clean;
   }
@@ -897,7 +1344,7 @@ function renderDisplayMathBlock(containerEl, rawDisplay, mathState) {
             }
             if (colTex) {
               const span = document.createElement('span');
-              renderLatexInto(span, `\\displaystyle ${colTex}`, false);
+              renderLatexInto(span, `\\displaystyle ${colTex}`, false, { isDisplayBlock: true });
               td.appendChild(span);
             }
             tr.appendChild(td);
@@ -1828,109 +2275,146 @@ function renderRichContent(containerEl, rawText, viewInstance, contextInfo) {
 
 function renderInlineAndMathTokens(containerEl, rawText, viewInstance, contextInfo) {
   const tokenRegex =
-    /(\[\[popup:([^\]|]+)(?:\|([^\]]+))?\]\])|(\[\[prob:([^\]]+)\]\])|(==([^=]+)==)|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]+?\\end\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\})|(\\\([\s\S]+?\\\)|\$[^$]+\$)|(\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\})/g;
+    /(\[\[prob:([^\]]+)\]\])|(==((?:[^=]|=(?!=))+)==)|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]+?\\end\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\})|(\\\([\s\S]+?\\\)|\$[^$]+\$)|(\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\})/g;
 
   const mathState = (contextInfo && contextInfo.mathState) || { eqCounter: 0, labels: {} };
-  let lastIdx = 0;
-  let prevWasDisplayMath = false;
-  let match;
-
-  while ((match = tokenRegex.exec(rawText)) !== null) {
-    const nextIsDisplayMath = Boolean(match[8] || match[10]);
-    if (match.index > lastIdx) {
-      let seg = rawText.slice(lastIdx, match.index);
-      if (prevWasDisplayMath && nextIsDisplayMath && /^\s*$/.test(seg)) {
-        seg = '';
-      } else {
-        if (prevWasDisplayMath) {
-          seg = seg.replace(/^[ \t]*\r?\n/, '');
-        }
-        if (nextIsDisplayMath) {
-          seg = seg.replace(/\r?\n[ \t]*$/, '');
-        }
-      }
-      if (seg) {
-        appendPureLatexAndText(containerEl, seg, viewInstance, contextInfo);
-      }
+  const inlineOnly = Boolean(contextInfo && contextInfo.inlineOnly);
+  let knownKeys = null;
+  if (viewInstance) {
+    if (typeof viewInstance.getKnownAnchorKeysSet === 'function') {
+      knownKeys = viewInstance.getKnownAnchorKeysSet();
+    } else if (viewInstance.doc && viewInstance.doc.popupDictionary) {
+      knownKeys = viewInstance.doc.popupDictionary;
     }
-
-    if (match[1]) {
-      const surfaceText = match[2];
-      const canonicalKey = match[3] || surfaceText;
-      if (viewInstance) {
-        const anchorWrap = createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextInfo);
-        containerEl.appendChild(anchorWrap);
-      } else {
-        const span = document.createElement('span');
-        renderInlineRichLabel(span, surfaceText);
-        containerEl.appendChild(span);
-      }
-      prevWasDisplayMath = false;
-    } else if (match[4]) {
-      const probName = match[5];
-      const probChip = document.createElement('a');
-      probChip.className = 'lmm-problem-link-chip';
-      probChip.innerHTML = `${ICONS.problemsPanel}<span></span>`;
-      probChip.style.cursor = 'pointer';
-      probChip.title = `Open Problem: ${probName}`;
-      probChip.querySelector('svg').style.width = '11px';
-      probChip.querySelector('svg').style.height = '11px';
-      renderInlineRichLabel(probChip.querySelector('span'), probName);
-      if (viewInstance) {
-        probChip.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          const fromProblemId = contextInfo && contextInfo.ownerType === 'problem' ? contextInfo.ownerId : null;
-          viewInstance.openProblemLink(probName, fromProblemId);
-        });
-      }
-      containerEl.appendChild(probChip);
-      prevWasDisplayMath = false;
-    } else if (match[6]) {
-      const markEl = document.createElement('mark');
-      markEl.className = 'lmm-text-highlight';
-      renderInlineRichLabel(markEl, match[7]);
-      markEl.title = 'Click to remove highlight';
-      if (viewInstance) {
-        markEl.addEventListener('click', (ev) => {
-          ev.stopPropagation();
-          viewInstance.guardUniverseEdit(() => {
-            viewInstance.removeHighlightToken(contextInfo, match[6], match[7]);
-          });
-        });
-      }
-      containerEl.appendChild(markEl);
-      prevWasDisplayMath = false;
-    } else if (match[8]) {
-      renderDisplayMathBlock(containerEl, match[8], mathState);
-      prevWasDisplayMath = true;
-    } else if (match[9]) {
-      const rawInline = match[9];
-      let latexSource = rawInline;
-      if (rawInline.startsWith('\\(') && rawInline.endsWith('\\)')) {
-        latexSource = rawInline.slice(2, -2);
-      } else if (rawInline.startsWith('$') && rawInline.endsWith('$')) {
-        latexSource = rawInline.slice(1, -1);
-      }
-      const mathEl = document.createElement('span');
-      renderLatexInto(mathEl, latexSource, false);
-      containerEl.appendChild(mathEl);
-      prevWasDisplayMath = false;
-    } else if (match[10]) {
-      renderLatexIncludeGraphics(containerEl, match[11], viewInstance, contextInfo);
-      prevWasDisplayMath = true;
-    }
-
-    lastIdx = tokenRegex.lastIndex;
   }
 
-  if (lastIdx < rawText.length) {
-    let tail = rawText.slice(lastIdx);
-    if (prevWasDisplayMath) {
-      tail = tail.replace(/^[ \t]*\r?\n/, '');
+  let prevWasDisplayMath = false;
+
+  const renderPlainChunk = (chunk, hasFollowingPopup = false) => {
+    if (!chunk) return;
+    let lastIdx = 0;
+    let match;
+    tokenRegex.lastIndex = 0;
+
+    while ((match = tokenRegex.exec(chunk)) !== null) {
+      const nextIsDisplayMath = !inlineOnly && Boolean(match[5] || match[7]);
+      if (match.index > lastIdx) {
+        let seg = chunk.slice(lastIdx, match.index);
+        if (prevWasDisplayMath && nextIsDisplayMath && /^\s*$/.test(seg)) {
+          seg = '';
+        } else {
+          if (prevWasDisplayMath) {
+            seg = seg.replace(/^[ \t]*\r?\n/, '');
+          }
+          if (nextIsDisplayMath) {
+            seg = seg.replace(/\r?\n[ \t]*$/, '');
+          }
+        }
+        if (seg) {
+          appendPureLatexAndText(containerEl, seg, viewInstance, contextInfo);
+        }
+      }
+
+      if (match[1]) {
+        const probName = match[2];
+        const probChip = document.createElement('a');
+        probChip.className = 'lmm-problem-link-chip';
+        probChip.innerHTML = `${ICONS.problemsPanel}<span></span>`;
+        probChip.style.cursor = 'pointer';
+        probChip.title = `Open Problem: ${probName}`;
+        probChip.querySelector('svg').style.width = '11px';
+        probChip.querySelector('svg').style.height = '11px';
+        renderInlineRichLabel(probChip.querySelector('span'), probName);
+        if (viewInstance) {
+          probChip.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const fromProblemId = contextInfo && contextInfo.ownerType === 'problem' ? contextInfo.ownerId : null;
+            viewInstance.openProblemLink(probName, fromProblemId);
+          });
+        }
+        containerEl.appendChild(probChip);
+        prevWasDisplayMath = false;
+      } else if (match[3]) {
+        const markEl = document.createElement('mark');
+        markEl.className = 'lmm-text-highlight';
+        renderInlineRichLabel(markEl, match[4]);
+        markEl.title = 'Click to remove highlight';
+        if (viewInstance) {
+          markEl.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            viewInstance.guardUniverseEdit(() => {
+              viewInstance.removeHighlightToken(contextInfo, match[3], match[4]);
+            });
+          });
+        }
+        containerEl.appendChild(markEl);
+        prevWasDisplayMath = false;
+      } else if (match[5]) {
+        if (inlineOnly) {
+          let inner = match[5];
+          if (inner.startsWith('$$') && inner.endsWith('$$')) inner = inner.slice(2, -2).trim();
+          else if (inner.startsWith('\\[') && inner.endsWith('\\]')) inner = inner.slice(2, -2).trim();
+          const mathEl = document.createElement('span');
+          renderLatexInto(mathEl, inner, false);
+          containerEl.appendChild(mathEl);
+          prevWasDisplayMath = false;
+        } else {
+          renderDisplayMathBlock(containerEl, match[5], mathState);
+          prevWasDisplayMath = true;
+        }
+      } else if (match[6]) {
+        const rawInline = match[6];
+        let latexSource = rawInline;
+        if (rawInline.startsWith('\\(') && rawInline.endsWith('\\)')) {
+          latexSource = rawInline.slice(2, -2);
+        } else if (rawInline.startsWith('$') && rawInline.endsWith('$')) {
+          latexSource = rawInline.slice(1, -1);
+        }
+        const mathEl = document.createElement('span');
+        renderLatexInto(mathEl, latexSource, false);
+        containerEl.appendChild(mathEl);
+        prevWasDisplayMath = false;
+      } else if (match[7]) {
+        renderLatexIncludeGraphics(containerEl, match[8], viewInstance, contextInfo);
+        prevWasDisplayMath = true;
+      }
+
+      lastIdx = tokenRegex.lastIndex;
     }
-    if (tail && (!prevWasDisplayMath || !/^\s*$/.test(tail))) {
-      appendPureLatexAndText(containerEl, tail, viewInstance, contextInfo);
+
+    if (lastIdx < chunk.length) {
+      let tail = chunk.slice(lastIdx);
+      if (prevWasDisplayMath) {
+        tail = tail.replace(/^[ \t]*\r?\n/, '');
+      }
+      if (tail && (!prevWasDisplayMath || hasFollowingPopup || !/^\s*$/.test(tail))) {
+        appendPureLatexAndText(containerEl, tail, viewInstance, contextInfo);
+        if (/\S/.test(tail)) prevWasDisplayMath = false;
+      }
     }
+  };
+
+  let scanIdx = 0;
+  let tok;
+  while ((tok = findNextPopupToken(rawText, scanIdx)) !== null) {
+    if (tok.start > scanIdx) {
+      renderPlainChunk(rawText.slice(scanIdx, tok.start), true);
+    }
+    const { surfaceText, canonicalKey } = parsePopupTokenBody(tok.body, knownKeys);
+    if (viewInstance) {
+      const anchorWrap = createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextInfo);
+      containerEl.appendChild(anchorWrap);
+    } else {
+      const span = document.createElement('span');
+      renderInlineRichLabel(span, surfaceText);
+      containerEl.appendChild(span);
+    }
+    prevWasDisplayMath = false;
+    scanIdx = tok.end;
+  }
+
+  if (scanIdx < rawText.length) {
+    renderPlainChunk(rawText.slice(scanIdx), false);
   }
 }
 
@@ -2147,16 +2631,18 @@ function createPopupAnchorDOM(surfaceText, canonicalKey, viewInstance, contextIn
     header.className = 'lmm-popup-card-header';
 
     const leftTitle = document.createElement('span');
+    leftTitle.className = 'lmm-popup-card-title';
     renderInlineRichLabel(leftTitle, canonicalKey);
 
     const rightControls = document.createElement('span');
     rightControls.style.display = 'inline-flex';
     rightControls.style.alignItems = 'center';
     rightControls.style.gap = '5px';
+    rightControls.style.flexShrink = '0';
 
     const obsLink = document.createElement('a');
     obsLink.className = 'lmm-obsidian-link-badge';
-    obsLink.textContent = `[[${stripMarkup(canonicalKey).slice(0, 24)}]]`;
+    obsLink.textContent = formatObsidianBadgeLabel(canonicalKey);
     obsLink.title = `Open Obsidian Note [[${canonicalKey}]] in reference folder`;
     obsLink.addEventListener('click', async (ev) => {
       ev.stopPropagation();
@@ -9637,16 +10123,19 @@ class LogicMindMapView extends TextFileView {
           const head = document.createElement('div');
           head.className = 'lmm-popup-card-header';
           const tSpan = document.createElement('span');
+          tSpan.className = 'lmm-popup-card-title';
           renderInlineRichLabel(tSpan, node.title);
 
           const rightControls = document.createElement('span');
           rightControls.style.display = 'inline-flex';
           rightControls.style.alignItems = 'center';
           rightControls.style.gap = '4px';
+          rightControls.style.flexShrink = '0';
 
           const obsLink = document.createElement('a');
           obsLink.className = 'lmm-obsidian-link-badge';
-          obsLink.textContent = `[[${node.title}]]`;
+          obsLink.textContent = formatObsidianBadgeLabel(node.title);
+          obsLink.title = `Open Obsidian Note [[${node.title}]] in reference folder`;
           obsLink.addEventListener('click', async (ev) => {
             ev.stopPropagation();
             await this.openOrSyncObsidianAnchorNote(node.title, this.getCombinedDefinitionForNode(node), {
@@ -10936,6 +11425,62 @@ class LogicMindMapView extends TextFileView {
     const extractToken = () => {
       const pos = inputEl.selectionStart || 0;
       const before = inputEl.value.slice(0, pos);
+      const lineStart = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) + 1;
+      const lineBefore = before.slice(lineStart);
+
+      // Mask out already-completed [[popup:...]] tokens on this line so their internal '$' never counts as unclosed
+      let maskedLine = lineBefore;
+      let tok;
+      let scanFrom = 0;
+      while ((tok = findNextPopupToken(maskedLine, scanFrom)) !== null) {
+        maskedLine =
+          maskedLine.slice(0, tok.start) +
+          ' '.repeat(tok.end - tok.start) +
+          maskedLine.slice(tok.end);
+        scanFrom = tok.end;
+      }
+
+      // Check for an unclosed $ or $$ math fragment leading up to the cursor
+      let unclosedStart = -1;
+      let unclosedDouble = false;
+      let idx = 0;
+      while (idx < maskedLine.length) {
+        if (maskedLine[idx] === '\\') {
+          idx += 2;
+          continue;
+        }
+        if (maskedLine[idx] === '$') {
+          const end = findMathSpanEnd(maskedLine, idx);
+          if (end > idx) {
+            idx = end;
+            continue;
+          }
+          unclosedStart = idx;
+          unclosedDouble = maskedLine.startsWith('$$', idx);
+          break;
+        }
+        idx++;
+      }
+
+      if (unclosedStart !== -1) {
+        const frag = lineBefore.slice(unclosedStart);
+        const minLen = unclosedDouble ? 3 : 2;
+        if (frag.length >= minLen && frag.length <= 36 && !frag.includes('[[')) {
+          return {
+            word: frag,
+            start: lineStart + unclosedStart,
+            end: pos,
+            isMathQuery: true,
+            mathDelim: unclosedDouble ? '$$' : '$'
+          };
+        }
+      }
+
+      const cmdMatch = before.match(/(\\[a-zA-Z0-9_.\-]{2,24})$/);
+      if (cmdMatch) {
+        return { word: cmdMatch[1], start: pos - cmdMatch[1].length, end: pos, isLatexCmd: true };
+      }
+
       const m = before.match(/([a-zA-Z0-9_.\-\u4e00-\u9fa5]{1,20})$/);
       if (!m) return null;
       const word = m[1];
@@ -10968,22 +11513,29 @@ class LogicMindMapView extends TextFileView {
         pTitle.style.paddingBottom = '3px';
         const pBody = document.createElement('div');
 
+        const setPreviewTitle = (prefix, label) => {
+          pTitle.appendChild(document.createTextNode(prefix));
+          const lblSpan = document.createElement('span');
+          renderInlineRichLabel(lblSpan, label);
+          pTitle.appendChild(lblSpan);
+        };
+
         if (type === 'block') {
-          pTitle.textContent = `Universe Block: ${item.title}`;
+          setPreviewTitle('Universe Block: ', item.title);
           renderRichContent(pBody, item.globalDef || item.globalNotes || 'Universe Title Block', this, {
             ownerType: 'preview',
             ownerId: item.key,
             field: 'preview'
           });
         } else if (type === 'anchor') {
-          pTitle.textContent = `Anchor: ${item.term}`;
+          setPreviewTitle('Anchor: ', item.term);
           renderRichContent(pBody, item.content || '', this, {
             ownerType: 'preview',
             ownerId: item.term,
             field: 'preview'
           });
         } else if (type === 'problem') {
-          pTitle.textContent = `Problem: ${item.name}`;
+          setPreviewTitle('Problem: ', item.name);
           renderRichContent(pBody, item.question || '', this, {
             ownerType: 'preview',
             ownerId: item.id,
@@ -10991,6 +11543,18 @@ class LogicMindMapView extends TextFileView {
           });
         }
         previewEl.append(pTitle, pBody);
+      };
+
+      const buildRowLabel = (iconEmoji, labelText) => {
+        const wrap = document.createElement('span');
+        wrap.className = 'lmm-autocomplete-item-label';
+        const iconSpan = document.createElement('span');
+        iconSpan.textContent = iconEmoji;
+        iconSpan.style.flexShrink = '0';
+        const lblSpan = document.createElement('span');
+        renderInlineRichLabel(lblSpan, labelText);
+        wrap.append(iconSpan, lblSpan);
+        return wrap;
       };
 
       if (blockMatches.length > 0) {
@@ -11005,7 +11569,7 @@ class LogicMindMapView extends TextFileView {
           const row = document.createElement('div');
           const isAct = activeTable === 'block' && activeIdx === idx;
           row.className = 'lmm-autocomplete-item' + (isAct ? ' is-active' : '');
-          row.innerHTML = `<span>📦 ${bItem.title}</span>`;
+          row.appendChild(buildRowLabel('📦', bItem.title));
           row.addEventListener('mouseenter', () => {
             activeTable = 'block';
             activeIdx = idx;
@@ -11036,7 +11600,7 @@ class LogicMindMapView extends TextFileView {
           const row = document.createElement('div');
           const isAct = activeTable === 'anchor' && activeIdx === idx;
           row.className = 'lmm-autocomplete-item' + (isAct ? ' is-active' : '');
-          row.innerHTML = `<span>⚓ ${aItem.term}</span>`;
+          row.appendChild(buildRowLabel('⚓', aItem.term));
           row.addEventListener('mouseenter', () => {
             activeTable = 'anchor';
             activeIdx = idx;
@@ -11067,7 +11631,7 @@ class LogicMindMapView extends TextFileView {
           const row = document.createElement('div');
           const isAct = activeTable === 'problem' && activeIdx === idx;
           row.className = 'lmm-autocomplete-item' + (isAct ? ' is-active' : '');
-          row.innerHTML = `<span>📝 ${pItem.name}</span>`;
+          row.appendChild(buildRowLabel('📝', pItem.name));
           row.addEventListener('mouseenter', () => {
             activeTable = 'problem';
             activeIdx = idx;
@@ -11094,6 +11658,7 @@ class LogicMindMapView extends TextFileView {
 
       this.autocompleteEl.append(tablesWrap, previewEl);
       this.autocompleteEl.style.display = 'flex';
+      flushRenderMathNow();
       this.positionAutocompleteEl(inputEl, placement);
     };
 
@@ -11112,6 +11677,7 @@ class LogicMindMapView extends TextFileView {
         const matchedAlias =
           aliases.find((al) => al.toLowerCase() === typedSurface.toLowerCase()) ||
           aliases.find((al) => al.toLowerCase().startsWith(typedSurface.toLowerCase())) ||
+          aliases.find((al) => al.toLowerCase().includes(typedSurface.toLowerCase())) ||
           aliases[0];
 
         this.invokeUniverseAnchor(item.term, item.content, item.notePath);
@@ -11136,13 +11702,27 @@ class LogicMindMapView extends TextFileView {
         }
 
         const before = inputEl.value.slice(0, tokenInfo.start);
-        const after = inputEl.value.slice(tokenInfo.end);
+        let after = inputEl.value.slice(tokenInfo.end);
         const isAscii = /^[a-zA-Z0-9_.\-]+$/.test(typedSurface);
+        const aliasHasLatex = /[$\\]/.test(matchedAlias);
         const isTooShort = isAscii
           ? (typedSurface.length <= 3 || (typedSurface.length <= 4 && matchedAlias.length >= 8)) &&
             typedSurface.length < matchedAlias.length
           : typedSurface.length <= 1 && typedSurface.length < matchedAlias.length;
-        const surfaceToInsert = isTooShort ? matchedAlias : typedSurface;
+        const surfaceToInsert =
+          aliasHasLatex && typedSurface.toLowerCase() !== matchedAlias.toLowerCase()
+            ? matchedAlias
+            : isTooShort
+              ? matchedAlias
+              : typedSurface;
+        if (
+          tokenInfo.isMathQuery &&
+          tokenInfo.mathDelim &&
+          surfaceToInsert.endsWith(tokenInfo.mathDelim) &&
+          after.startsWith(tokenInfo.mathDelim)
+        ) {
+          after = after.slice(tokenInfo.mathDelim.length);
+        }
         const token = `[[popup:${surfaceToInsert}|${item.term}]]`;
         inputEl.value = before + token + after;
         const newCursorPos = before.length + token.length;
@@ -11291,6 +11871,15 @@ class LogicMindMapView extends TextFileView {
       .map((x) => x.entry);
   }
 
+  getKnownAnchorKeysSet() {
+    const keys = new Set(Object.keys((this.doc && this.doc.popupDictionary) || {}));
+    const uAnchors = this.plugin && this.plugin.universe && this.plugin.universe.anchors;
+    if (uAnchors) {
+      Object.keys(uAnchors).forEach((k) => keys.add(k));
+    }
+    return keys;
+  }
+
   resolveAnchorData(canonicalKey) {
     if (this.doc.popupDictionary && this.doc.popupDictionary[canonicalKey]) {
       return this.doc.popupDictionary[canonicalKey];
@@ -11418,7 +12007,7 @@ class LogicMindMapView extends TextFileView {
 
       const aliases = splitAliases(anchorTerm);
       const frontmatter =
-        aliases.length > 1 ? `---\naliases: [${aliases.map((a) => `"${a}"`).join(', ')}]\n---\n\n` : '';
+        aliases.length > 1 ? `---\naliases: [${aliases.map((a) => JSON.stringify(a)).join(', ')}]\n---\n\n` : '';
       const fullMarkdown = `${frontmatter}# ${anchorTerm}\n\n${content || ''}\n`;
 
       const localEntry = this.doc.popupDictionary && this.doc.popupDictionary[anchorTerm];
@@ -11500,7 +12089,7 @@ class LogicMindMapView extends TextFileView {
       const content = anchorEntry?.content || this.doc.popupDictionary[newTerm]?.content || '';
       const aliases = splitAliases(newTerm);
       const frontmatter =
-        aliases.length > 1 ? `---\naliases: [${aliases.map((a) => `"${a}"`).join(', ')}]\n---\n\n` : '';
+        aliases.length > 1 ? `---\naliases: [${aliases.map((a) => JSON.stringify(a)).join(', ')}]\n---\n\n` : '';
       await this.app.vault.modify(existingFile, `${frontmatter}# ${newTerm}\n\n${content}\n`);
 
       if (this.doc.popupDictionary[newTerm]) {
@@ -11554,13 +12143,14 @@ class LogicMindMapView extends TextFileView {
     }
     this.doc.invokedAnchorKeys = (this.doc.invokedAnchorKeys || []).map((k) => (k === oldKey ? newKey : k));
 
-    const escaped = oldKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const reWithPipe = new RegExp(`\\[\\[popup:([^\\]|]+)\\|${escaped}\\]\\]`, 'g');
-    const reShort = new RegExp(`\\[\\[popup:${escaped}\\]\\]`, 'g');
+    const knownKeys = this.getKnownAnchorKeysSet();
+    knownKeys.add(oldKey);
     const replaceFn = (str) =>
-      (str || '')
-        .replace(reWithPipe, `[[popup:${newKey}|${newKey}]]`)
-        .replace(reShort, `[[popup:${newKey}|${newKey}]]`);
+      replacePopupTokens(
+        str || '',
+        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${newKey}|${newKey}]]` : tok.raw),
+        knownKeys
+      );
 
     Object.values(this.doc.nodes).forEach((n) => {
       if (stripMarkup(n.title).trim() === oldKey) {
@@ -11605,9 +12195,14 @@ class LogicMindMapView extends TextFileView {
   async deleteAnchorEverywhereInMindmap(canonicalKey) {
     if (!canonicalKey) return;
     const oldEntry = this.doc.popupDictionary[canonicalKey];
-    const escaped = canonicalKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const re = new RegExp(`\\[\\[popup:([^\\]|]+)(?:\\|${escaped})?\\]\\]`, 'g');
-    const stripAll = (str) => (str || '').replace(re, '$1');
+    const knownKeys = this.getKnownAnchorKeysSet();
+    knownKeys.add(canonicalKey);
+    const stripAll = (str) =>
+      replacePopupTokens(
+        str || '',
+        (tok) => (tok.canonicalKey === canonicalKey ? tok.surfaceText : tok.raw),
+        knownKeys
+      );
 
     Object.values(this.doc.nodes).forEach((n) => {
       if (n.isTitleAnchor && stripMarkup(n.title).trim() === canonicalKey) {
@@ -11678,8 +12273,7 @@ class LogicMindMapView extends TextFileView {
     if (applyAll) {
       const replaceAllPlain = (str) => {
         if (!str) return str;
-        return str
-          .split(/(\[\[popup:[^\]]+\]\])/g)
+        return splitByPopupTokens(str)
           .map((seg) => (seg.startsWith('[[popup:') ? seg : seg.split(surfaceText).join(token)))
           .join('');
       };
@@ -11720,8 +12314,7 @@ class LogicMindMapView extends TextFileView {
     const repOnce = (str) => {
       if (!str) return str;
       let done = false;
-      return str
-        .split(/(\[\[popup:[^\]]+\]\])/g)
+      return splitByPopupTokens(str)
         .map((seg) => {
           if (done || seg.startsWith('[[popup:')) return seg;
           const idx = seg.indexOf(target);
@@ -11820,12 +12413,16 @@ class LogicMindMapView extends TextFileView {
         if (contextInfo.ownerType === 'node' && this.doc.nodes[contextInfo.ownerId]) {
           const n = this.doc.nodes[contextInfo.ownerId];
           if (n[contextInfo.field]) {
-            n[contextInfo.field] = n[contextInfo.field].replace(token1, surfaceText).replace(token2, surfaceText);
+            n[contextInfo.field] = n[contextInfo.field]
+              .replace(token1, () => surfaceText)
+              .replace(token2, () => surfaceText);
           }
         } else if (contextInfo.ownerType === 'problem') {
           const p = (this.doc.problems || []).find((x) => x.id === contextInfo.ownerId);
           if (p && p[contextInfo.field]) {
-            p[contextInfo.field] = p[contextInfo.field].replace(token1, surfaceText).replace(token2, surfaceText);
+            p[contextInfo.field] = p[contextInfo.field]
+              .replace(token1, () => surfaceText)
+              .replace(token2, () => surfaceText);
           }
         }
         this.persistChanges(true);
@@ -12117,8 +12714,8 @@ class LogicMindMapView extends TextFileView {
         topLinks.style.justifyContent = 'flex-end';
         const obsBadge = document.createElement('a');
         obsBadge.className = 'lmm-obsidian-link-badge';
-        obsBadge.textContent = `[[${entry.term}]]`;
-        obsBadge.title = 'Open Obsidian reference note';
+        obsBadge.textContent = formatObsidianBadgeLabel(entry.term);
+        obsBadge.title = `Open Obsidian reference note [[${entry.term}]]`;
         obsBadge.addEventListener('click', async (ev) => {
           ev.stopPropagation();
           await this.flushPendingEditsDurable();
@@ -13811,7 +14408,7 @@ class LogicMindMapView extends TextFileView {
           }
           const labelSpan = document.createElement('span');
           labelSpan.className = 'lmm-qp-tag-ac-label';
-          labelSpan.textContent = cand.name;
+          renderInlineRichLabel(labelSpan, cand.name);
           item.appendChild(labelSpan);
           item.addEventListener('mousedown', (ev) => {
             ev.preventDefault();
@@ -14683,7 +15280,7 @@ class LogicMindMapView extends TextFileView {
     box.className = 'lmm-linked-problems-box';
     const title = document.createElement('div');
     title.className = 'lmm-linked-problems-title';
-    title.textContent = `Linked Problems (#${tagKey})`;
+    renderInlineRichLabel(title, `Linked Problems (#${tagKey})`);
     box.appendChild(title);
 
     matchedProblems.forEach((p) => {
@@ -17632,13 +18229,12 @@ class LogicMindMapPlugin extends Plugin {
       delete u.anchors[oldKey];
     }
 
-    const escaped = oldKey.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const reWithPipe = new RegExp(`\\[\\[popup:([^\\]|]+)\\|${escaped}\\]\\]`, 'g');
-    const reShort = new RegExp(`\\[\\[popup:${escaped}\\]\\]`, 'g');
     const replaceFn = (str) =>
-      (str || '')
-        .replace(reWithPipe, `[[popup:${newKey}|${newKey}]]`)
-        .replace(reShort, `[[popup:${newKey}|${newKey}]]`);
+      replacePopupTokens(
+        str || '',
+        (tok) => (tok.canonicalKey === oldKey ? `[[popup:${newKey}|${newKey}]]` : tok.raw),
+        u.anchors
+      );
 
     const files = this.app.vault.getFiles().filter((f) => f.extension === EXTENSION_LMM);
     for (const file of files) {
@@ -18022,13 +18618,12 @@ class LogicMindMapPlugin extends Plugin {
         }
 
         for (const [oldA, newA] of renamedAnchorsMap.entries()) {
-          const escaped = oldA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const reWithPipe = new RegExp(`\\[\\[popup:([^\\]|]+)\\|${escaped}\\]\\]`, 'g');
-          const reShort = new RegExp(`\\[\\[popup:${escaped}\\]\\]`, 'g');
           const repFn = (str) =>
-            (str || '')
-              .replace(reWithPipe, `[[popup:${newA}|${newA}]]`)
-              .replace(reShort, `[[popup:${newA}|${newA}]]`);
+            replacePopupTokens(
+              str || '',
+              (tok) => (tok.canonicalKey === oldA ? `[[popup:${newA}|${newA}]]` : tok.raw),
+              doc.popupDictionary
+            );
 
           if (doc.popupDictionary && doc.popupDictionary[oldA]) {
             doc.popupDictionary[newA] = {
@@ -18076,9 +18671,14 @@ class LogicMindMapPlugin extends Plugin {
         }
 
         for (const delA of deletedAnchorKeys) {
-          const escaped = delA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-          const re = new RegExp(`\\[\\[popup:([^\\]|]+)(?:\\|${escaped})?\\]\\]`, 'g');
-          const stripFn = (str) => (str || '').replace(re, '$1');
+          const knownSet = new Set(Object.keys(doc.popupDictionary || {}));
+          knownSet.add(delA);
+          const stripFn = (str) =>
+            replacePopupTokens(
+              str || '',
+              (tok) => (tok.canonicalKey === delA ? tok.surfaceText : tok.raw),
+              knownSet
+            );
 
           if (doc.popupDictionary && doc.popupDictionary[delA]) {
             delete doc.popupDictionary[delA];
