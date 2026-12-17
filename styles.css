@@ -1885,6 +1885,53 @@
   font-weight: 600;
 }
 
+.lmm-tag-pill.is-clickable {
+  cursor: pointer;
+}
+
+.lmm-tag-pill.is-clickable:hover {
+  background: #dbeafe;
+  border-color: #93c5fd;
+}
+
+.lmm-prob-tag-filter-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--background-modifier-border, #e2e8f0);
+}
+
+.lmm-prob-tag-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.lmm-prob-filter-mode-btn {
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.lmm-prob-filter-mode-btn:hover {
+  border-color: #3b82f6;
+  color: #1d4ed8;
+}
+
+.lmm-prob-filter-mode-btn.is-and {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+
 .lmm-tagging-step-banner {
   padding: 6px 8px;
   background: #fefce8;
@@ -2915,6 +2962,13 @@
   max-width: 260px;
   line-height: 1.5;
   padding: 1px 0;
+}
+
+.lmm-qp-tag-ac-count {
+  font-size: 10px;
+  font-weight: 600;
+  color: #64748b;
+  flex-shrink: 0;
 }
 
 .lmm-qp-bank-hint {

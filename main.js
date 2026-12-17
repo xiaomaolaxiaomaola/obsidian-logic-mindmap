@@ -451,7 +451,7 @@ function matchAliasScore(query, canonicalTerm) {
 function stripMarkup(str) {
   if (!str) return '';
   return replacePopupTokens(str, (t) => t.surfaceText)
-    .replace(/\[\[prob:([^\]]+)\]\]/g, '$1')
+    .replace(/\[\[prob:((?:[^\]]|\](?!\](?!\])))+)\]\]/g, '$1')
     .replace(/==([^=]+)==/g, '$1');
 }
 
@@ -2275,7 +2275,7 @@ function renderRichContent(containerEl, rawText, viewInstance, contextInfo) {
 
 function renderInlineAndMathTokens(containerEl, rawText, viewInstance, contextInfo) {
   const tokenRegex =
-    /(\[\[prob:([^\]]+)\]\])|(==((?:[^=]|=(?!=))+)==)|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]+?\\end\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\})|(\\\([\s\S]+?\\\)|\$[^$]+\$)|(\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\})/g;
+    /(\[\[prob:((?:[^\]]|\](?!\](?!\])))+)\]\])|(==((?:[^=]|=(?!=))+)==)|(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\begin\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\}[\s\S]+?\\end\{(?:equation\*?|align\*?|aligned|gather\*?|multline\*?|cases|matrix|pmatrix|bmatrix|vmatrix)\})|(\\\([\s\S]+?\\\)|\$[^$]+\$)|(\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\})/g;
 
   const mathState = (contextInfo && contextInfo.mathState) || { eqCounter: 0, labels: {} };
   const inlineOnly = Boolean(contextInfo && contextInfo.inlineOnly);
@@ -3912,6 +3912,10 @@ class LogicMindMapView extends TextFileView {
     this.focusedProblemId = null;
     this.selectedProblemId = null;
     this.problemsFilterNodeId = null;
+    this.problemsFilterTags = [];
+    this.problemsTagFilterMode = 'or';
+    this.problemsTagFilterOpen = false;
+    this._pendingFocusTagFilterInput = false;
     this.problemsReturnContext = null;
     this.problemsListKeyboardActive = false;
     this.pendingProblemFocusRole = null;
@@ -6693,6 +6697,25 @@ class LogicMindMapView extends TextFileView {
         p.tags = Array.from(new Set(nextTags));
       }
     });
+    if (Array.isArray(this.problemsFilterTags) && this.problemsFilterTags.length > 0) {
+      let filterTouched = false;
+      const nextFilter = this.problemsFilterTags.map((t) => {
+        if (stripMarkup(String(t)).trim().toLowerCase() === oldLow) {
+          filterTouched = true;
+          return newTag;
+        }
+        return t;
+      });
+      if (filterTouched) {
+        const seen = new Set();
+        this.problemsFilterTags = nextFilter.filter((t) => {
+          const low = stripMarkup(String(t)).trim().toLowerCase();
+          if (!low || seen.has(low)) return false;
+          seen.add(low);
+          return true;
+        });
+      }
+    }
   }
 
   updateSingleNodeProblemBadge(nodeEl, node, taggedProblems) {
@@ -7061,18 +7084,57 @@ class LogicMindMapView extends TextFileView {
     return true;
   }
 
+  getActiveProblemFilterTags() {
+    const entries = [];
+    const seen = new Set();
+    if (this.problemsFilterNodeId && this.doc && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]) {
+      const nodeTitle = stripMarkup(this.doc.nodes[this.problemsFilterNodeId].title).trim();
+      const low = nodeTitle.toLowerCase();
+      if (low && !seen.has(low)) {
+        seen.add(low);
+        entries.push({ tag: nodeTitle, fromNode: true });
+      }
+    }
+    if (Array.isArray(this.problemsFilterTags)) {
+      for (const raw of this.problemsFilterTags) {
+        const clean = stripMarkup(String(raw || '')).trim();
+        const low = clean.toLowerCase();
+        if (!low || seen.has(low)) continue;
+        seen.add(low);
+        entries.push({ tag: clean, fromNode: false });
+      }
+    }
+    return entries;
+  }
+
   getVisibleProblemsList() {
-    if (this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]) {
-      const tagged = this.getProblemsTaggedForNode(this.doc.nodes[this.problemsFilterNodeId]);
+    const activeEntries = this.getActiveProblemFilterTags();
+    if (activeEntries.length > 0) {
+      const tagIndex = this.buildProblemTagIndex();
+      let filtered = [];
+      if (activeEntries.length === 1) {
+        filtered = this.queryProblemTagIndex(activeEntries[0].tag, tagIndex);
+      } else if (this.problemsTagFilterMode === 'and') {
+        const idSets = activeEntries.map(
+          (e) => new Set(this.queryProblemTagIndex(e.tag, tagIndex).map((p) => p.id))
+        );
+        filtered = (this.doc.problems || []).filter((p) => idSets.every((s) => s.has(p.id)));
+      } else {
+        const unionIds = new Set();
+        activeEntries.forEach((e) => {
+          this.queryProblemTagIndex(e.tag, tagIndex).forEach((p) => unionIds.add(p.id));
+        });
+        filtered = (this.doc.problems || []).filter((p) => unionIds.has(p.id));
+      }
       if (this.editingProblemId) {
         const blankActive = (this.doc.problems || []).find(
           (p) => p.id === this.editingProblemId && p._isBlankDraft
         );
-        if (blankActive && !tagged.some((p) => p.id === blankActive.id)) {
-          return [...tagged, blankActive];
+        if (blankActive && !filtered.some((p) => p.id === blankActive.id)) {
+          return [...filtered, blankActive];
         }
       }
-      return tagged;
+      return filtered;
     }
     return this.doc.problems || [];
   }
@@ -7080,6 +7142,10 @@ class LogicMindMapView extends TextFileView {
   getFilterNodeAutoTag() {
     if (this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]) {
       const clean = stripMarkup(this.doc.nodes[this.problemsFilterNodeId].title).trim();
+      if (clean && !isDefaultPlaceholderTitle(clean)) return clean;
+    }
+    if (Array.isArray(this.problemsFilterTags) && this.problemsFilterTags.length === 1) {
+      const clean = stripMarkup(String(this.problemsFilterTags[0] || '')).trim();
       if (clean && !isDefaultPlaceholderTitle(clean)) return clean;
     }
     return '';
@@ -7127,6 +7193,8 @@ class LogicMindMapView extends TextFileView {
     }
 
     this.problemsFilterNodeId = nodeId && this.doc.nodes && this.doc.nodes[nodeId] ? nodeId : null;
+    this.problemsFilterTags = [];
+    this.problemsTagFilterOpen = false;
     this.problemsPaneOpen = true;
     this.editingProblemId = null;
     this.pendingProblemFocusRole = null;
@@ -7164,6 +7232,8 @@ class LogicMindMapView extends TextFileView {
     this.problemsPaneOpen = false;
     this.secondaryCascadeProblemId = null;
     this.problemsFilterNodeId = null;
+    this.problemsFilterTags = [];
+    this.problemsTagFilterOpen = false;
     this.problemsListKeyboardActive = false;
     this.editingProblemId = null;
     this.selectedProblemId = null;
@@ -9877,15 +9947,18 @@ class LogicMindMapView extends TextFileView {
     for (let i = 0; i < probs.length; i++) {
       const p = probs[i];
       const tags = p && p.tags ? p.tags : [];
+      const seenForProb = new Set();
       for (let j = 0; j < tags.length; j++) {
-        const tl = String(tags[j] || '').toLowerCase();
-        if (!tl) continue;
+        const raw = stripMarkup(String(tags[j] || '')).trim();
+        const tl = raw.toLowerCase();
+        if (!tl || seenForProb.has(tl)) continue;
+        seenForProb.add(tl);
         let bucket = index.get(tl);
         if (!bucket) {
           bucket = [];
           index.set(tl, bucket);
         }
-        bucket.push({ prob: p, order: i });
+        bucket.push({ prob: p, order: i, rawTag: raw });
       }
     }
     return index;
@@ -9893,36 +9966,12 @@ class LogicMindMapView extends TextFileView {
 
   queryProblemTagIndex(rawTitleOrTag, tagIndex = null) {
     if (!rawTitleOrTag) return [];
-    const cleanTitle = stripMarkup(rawTitleOrTag).trim();
-    if (!cleanTitle) return [];
+    const key = stripMarkup(String(rawTitleOrTag)).trim().toLowerCase();
+    if (!key) return [];
     const idx = tagIndex || this.buildProblemTagIndex();
-    const keys = new Set();
-    keys.add(cleanTitle.toLowerCase());
-    const rawLower = String(rawTitleOrTag).trim().toLowerCase();
-    if (rawLower) keys.add(rawLower);
-    splitAliases(cleanTitle).forEach((a) => {
-      const al = a.toLowerCase();
-      if (al) keys.add(al);
-    });
-    splitAliases(rawTitleOrTag).forEach((a) => {
-      const al = a.toLowerCase();
-      if (al) keys.add(al);
-    });
-    const seenIds = new Set();
-    const matched = [];
-    keys.forEach((k) => {
-      const bucket = idx.get(k);
-      if (!bucket) return;
-      for (let i = 0; i < bucket.length; i++) {
-        const item = bucket[i];
-        if (!seenIds.has(item.prob.id)) {
-          seenIds.add(item.prob.id);
-          matched.push(item);
-        }
-      }
-    });
-    matched.sort((a, b) => a.order - b.order);
-    return matched.map((item) => item.prob);
+    const bucket = idx.get(key);
+    if (!bucket || bucket.length === 0) return [];
+    return bucket.map((item) => item.prob);
   }
 
   /**
@@ -11428,6 +11477,20 @@ class LogicMindMapView extends TextFileView {
       const lineStart = Math.max(before.lastIndexOf('\n'), before.lastIndexOf('\r')) + 1;
       const lineBefore = before.slice(lineStart);
 
+      // Problem link autocomplete triggers ONLY after typing `[[prob:`
+      const probOpenIdx = lineBefore.lastIndexOf('[[prob:');
+      if (probOpenIdx !== -1) {
+        const afterOpen = lineBefore.slice(probOpenIdx + 7);
+        if (!afterOpen.includes(']]')) {
+          return {
+            word: afterOpen,
+            start: lineStart + probOpenIdx,
+            end: pos,
+            isProbLink: true
+          };
+        }
+      }
+
       // Mask out already-completed [[popup:...]] tokens on this line so their internal '$' never counts as unclosed
       let maskedLine = lineBefore;
       let tok;
@@ -11627,11 +11690,20 @@ class LogicMindMapView extends TextFileView {
         h.textContent = 'Local Problems';
         probList.appendChild(h);
 
-        problemMatches.forEach((pItem, idx) => {
+        problemMatches.forEach((pEntry, idx) => {
+          const pItem = pEntry && pEntry.prob ? pEntry.prob : pEntry;
+          const isNodeTagged = Boolean(pEntry && pEntry.isNodeTagged);
           const row = document.createElement('div');
           const isAct = activeTable === 'problem' && activeIdx === idx;
           row.className = 'lmm-autocomplete-item' + (isAct ? ' is-active' : '');
           row.appendChild(buildRowLabel('📝', pItem.name));
+          if (isNodeTagged) {
+            row.title = 'Tagged with this node';
+            const dot = document.createElement('span');
+            dot.className = 'lmm-qp-tag-ac-dot';
+            dot.setAttribute('aria-hidden', 'true');
+            row.appendChild(dot);
+          }
           row.addEventListener('mouseenter', () => {
             activeTable = 'problem';
             activeIdx = idx;
@@ -11653,7 +11725,8 @@ class LogicMindMapView extends TextFileView {
       const currentPool =
         activeTable === 'block' ? blockMatches : activeTable === 'anchor' ? anchorMatches : problemMatches;
       if (currentPool[activeIdx]) {
-        updatePreview(activeTable, currentPool[activeIdx]);
+        const cur = currentPool[activeIdx];
+        updatePreview(activeTable, activeTable === 'problem' && cur.prob ? cur.prob : cur);
       }
 
       this.autocompleteEl.append(tablesWrap, previewEl);
@@ -11735,10 +11808,19 @@ class LogicMindMapView extends TextFileView {
       }
 
       if (type === 'problem') {
+        const probItem = item && item.prob ? item.prob : item;
+        if (!probItem || !probItem.name) return;
         const before = inputEl.value.slice(0, tokenInfo.start);
-        const after = inputEl.value.slice(tokenInfo.end);
-        const token = `[[prob:${item.name}]]`;
+        let after = inputEl.value.slice(tokenInfo.end);
+        if (after.startsWith(']]')) {
+          after = after.slice(2);
+        }
+        const token = `[[prob:${probItem.name}]]`;
         inputEl.value = before + token + after;
+        const newCursorPos = before.length + token.length;
+        if (typeof inputEl.setSelectionRange === 'function') {
+          inputEl.setSelectionRange(newCursorPos, newCursorPos);
+        }
         options.onCommitText(inputEl.value);
         this.hideAutocomplete();
       }
@@ -11750,6 +11832,22 @@ class LogicMindMapView extends TextFileView {
         this.hideAutocomplete();
         return;
       }
+
+      if (tokenInfo.isProbLink) {
+        blockMatches = [];
+        anchorMatches = [];
+        if (options.isTitleInput) {
+          problemMatches = [];
+        } else {
+          const contextNodeId = options && options.nodeId ? options.nodeId : null;
+          problemMatches = this.searchProblemsForAutocomplete(tokenInfo.word, contextNodeId).slice(0, 10);
+        }
+        activeTable = 'problem';
+        activeIdx = 0;
+        renderTables();
+        return;
+      }
+
       const q = tokenInfo.word;
 
       blockMatches = options.isTitleInput
@@ -11758,13 +11856,10 @@ class LogicMindMapView extends TextFileView {
 
       anchorMatches = this.searchAllAvailableAnchors(q).slice(0, 6);
 
-      problemMatches = (this.doc.problems || [])
-        .filter((p) => p.name && p.name.toLowerCase().startsWith(q.toLowerCase()))
-        .slice(0, 5);
+      problemMatches = [];
 
       if (blockMatches.length > 0) activeTable = 'block';
-      else if (anchorMatches.length > 0) activeTable = 'anchor';
-      else activeTable = 'problem';
+      else activeTable = 'anchor';
       activeIdx = 0;
 
       renderTables();
@@ -11785,9 +11880,15 @@ class LogicMindMapView extends TextFileView {
         activeIdx = (activeIdx - 1 + pool.length) % pool.length;
         renderTables();
       } else if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && (ev.key === 'ArrowRight' || ev.key === 'ArrowLeft')) {
-        if (blockMatches.length > 0 && anchorMatches.length > 0) {
+        const availableTables = [];
+        if (blockMatches.length > 0) availableTables.push('block');
+        if (anchorMatches.length > 0) availableTables.push('anchor');
+        if (problemMatches.length > 0) availableTables.push('problem');
+        if (availableTables.length > 1) {
           ev.preventDefault();
-          activeTable = activeTable === 'block' ? 'anchor' : 'block';
+          const curIdx = availableTables.indexOf(activeTable);
+          const dir = ev.key === 'ArrowRight' ? 1 : -1;
+          activeTable = availableTables[(curIdx + dir + availableTables.length) % availableTables.length];
           activeIdx = 0;
           renderTables();
         }
@@ -11869,6 +11970,74 @@ class LogicMindMapView extends TextFileView {
       .filter((x) => x.score >= 0.45)
       .sort((a, b) => b.score - a.score)
       .map((x) => x.entry);
+  }
+
+  searchProblemsForAutocomplete(query, contextNodeId = null) {
+    const probs = this.doc && Array.isArray(this.doc.problems) ? this.doc.problems : [];
+    const q = String(query || '').trim().toLowerCase();
+    const qToks = q ? q.split(/\s+/).filter(Boolean) : [];
+
+    const nodeTaggedIds = new Set();
+    if (contextNodeId && this.doc && this.doc.nodes && this.doc.nodes[contextNodeId]) {
+      this.getProblemsTaggedForNode(this.doc.nodes[contextNodeId]).forEach((p) => {
+        if (p && p.id) nodeTaggedIds.add(p.id);
+      });
+    }
+
+    const scored = [];
+    for (let i = 0; i < probs.length; i++) {
+      const p = probs[i];
+      if (!p || !p.name) continue;
+      const nameLow = String(p.name).trim().toLowerCase();
+      const rawNameLow = String(p.rawName || '').trim().toLowerCase();
+      const withoutBank = nameLow.replace(/^\[[^\]]*\]\s*/, '').trim();
+      const numOnly = withoutBank.replace(/^(?:ex|eg|thm|lem|prop|cor|def|sec|prob|problem)\.?\s*/i, '').trim();
+      const isNodeTagged = nodeTaggedIds.has(p.id) ? 1 : 0;
+
+      let tier = 0;
+      let fineScore = 0;
+      if (!q) {
+        tier = 1;
+        fineScore = 0;
+      } else if (nameLow === q || rawNameLow === q || withoutBank === q || numOnly === q) {
+        tier = 4;
+        fineScore = 1;
+      } else if (
+        nameLow.startsWith(q) ||
+        rawNameLow.startsWith(q) ||
+        withoutBank.startsWith(q) ||
+        numOnly.startsWith(q)
+      ) {
+        tier = 3;
+        fineScore = 1 / (nameLow.length + 1);
+      } else if (nameLow.includes(q) || (qToks.length > 1 && qToks.every((t) => nameLow.includes(t)))) {
+        tier = 2;
+        fineScore = nameLow.includes(q) ? 0.5 : 0.3;
+      } else {
+        const fuzzy = Math.max(
+          matchAliasScore(q, p.name || ''),
+          withoutBank ? matchAliasScore(q, withoutBank) : 0
+        );
+        if (fuzzy >= 0.45) {
+          tier = 1;
+          fineScore = fuzzy;
+        }
+      }
+
+      if (tier > 0) {
+        scored.push({ prob: p, isNodeTagged, tier, fineScore, origIdx: i });
+      }
+    }
+
+    scored.sort(
+      (a, b) =>
+        b.tier - a.tier ||
+        b.isNodeTagged - a.isNodeTagged ||
+        b.fineScore - a.fineScore ||
+        a.origIdx - b.origIdx
+    );
+
+    return scored.map((item) => ({ prob: item.prob, isNodeTagged: item.isNodeTagged === 1 }));
   }
 
   getKnownAnchorKeysSet() {
@@ -12916,7 +13085,8 @@ class LogicMindMapView extends TextFileView {
     if (!this._problemCardHeightCache) this._problemCardHeightCache = new Map();
     const visibleProblems = this.getVisibleProblemsList();
     const totalCount = (this.doc.problems || []).length;
-    const isFiltered = Boolean(this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]);
+    const activeFilterEntries = this.getActiveProblemFilterTags();
+    const isFiltered = activeFilterEntries.length > 0;
     const visibleIdSet = new Set(visibleProblems.map((p) => p.id));
 
     const customScrollRestore = this._pendingProblemsScrollRestore || null;
@@ -13002,11 +13172,11 @@ class LogicMindMapView extends TextFileView {
 
     const titleGroup = document.createElement('div');
     titleGroup.className = 'lmm-panel-title-group';
-    if (isFiltered) {
-      const nodeTitle = stripMarkup(this.doc.nodes[this.problemsFilterNodeId].title).trim();
+    if (isFiltered && activeFilterEntries.length === 1 && activeFilterEntries[0].fromNode) {
+      const nodeTitle = activeFilterEntries[0].tag;
       const filterChip = document.createElement('span');
       filterChip.className = 'lmm-panel-filter-chip';
-      filterChip.textContent = `#${nodeTitle}`;
+      renderInlineRichLabel(filterChip, `#${nodeTitle}`);
       filterChip.title = `Filtered by #${nodeTitle}`;
 
       const countSpan = document.createElement('span');
@@ -13015,11 +13185,29 @@ class LogicMindMapView extends TextFileView {
 
       const clearFilterBtn = this.createIconBtn(ICONS.close, 'Show all problems', () => {
         this.problemsFilterNodeId = null;
+        this.problemsFilterTags = [];
+        this.problemsTagFilterOpen = false;
         this.renderAll();
       });
       clearFilterBtn.style.width = '18px';
       clearFilterBtn.style.height = '18px';
       titleGroup.append(filterChip, countSpan, clearFilterBtn);
+    } else if (isFiltered) {
+      const titleSpan = document.createElement('span');
+      titleSpan.textContent = 'Filtered';
+      const countSpan = document.createElement('span');
+      countSpan.className = 'lmm-panel-count';
+      countSpan.textContent = `(${visibleProblems.length}/${totalCount})`;
+
+      const clearFilterBtn = this.createIconBtn(ICONS.close, 'Clear all tag filters', () => {
+        this.problemsFilterNodeId = null;
+        this.problemsFilterTags = [];
+        this.problemsTagFilterOpen = false;
+        this.renderAll();
+      });
+      clearFilterBtn.style.width = '18px';
+      clearFilterBtn.style.height = '18px';
+      titleGroup.append(titleSpan, countSpan, clearFilterBtn);
     } else {
       const titleSpan = document.createElement('span');
       titleSpan.textContent = 'Problems';
@@ -13032,6 +13220,21 @@ class LogicMindMapView extends TextFileView {
 
     const controls = document.createElement('div');
     controls.className = 'lmm-panel-header-controls';
+
+    const filterTagBtn = this.createIconBtn(
+      ICONS.tag,
+      this.problemsTagFilterOpen ? 'Hide Tag Filter' : 'Filter by Tags (Multi-Tag)',
+      () => {
+        this.problemsTagFilterOpen = !this.problemsTagFilterOpen;
+        if (this.problemsTagFilterOpen) {
+          this._pendingFocusTagFilterInput = true;
+        }
+        this.renderProblemsPane();
+      },
+      this.problemsTagFilterOpen || (this.problemsFilterTags && this.problemsFilterTags.length > 0) ? 'is-active' : ''
+    );
+    filterTagBtn.style.width = '22px';
+    filterTagBtn.style.height = '22px';
 
     const splitBtn = this.createIconBtn(
       ICONS.splitScreen,
@@ -13088,9 +13291,13 @@ class LogicMindMapView extends TextFileView {
     closePaneBtn.style.width = '22px';
     closePaneBtn.style.height = '22px';
 
-    controls.append(splitBtn, fullBtn, importTexBtn, addProbBtn, closePaneBtn);
+    controls.append(filterTagBtn, splitBtn, fullBtn, importTexBtn, addProbBtn, closePaneBtn);
     titleRow.appendChild(controls);
     header.appendChild(titleRow);
+
+    if (this.problemsTagFilterOpen || (this.problemsFilterTags && this.problemsFilterTags.length > 0)) {
+      this.renderProblemsTagFilterBar(header, activeFilterEntries);
+    }
 
     if (this.batchImportOpen) {
       this.renderBatchImportSection(header);
@@ -13251,6 +13458,233 @@ class LogicMindMapView extends TextFileView {
         }
         this.focusAndRevealProblemCard(listEl, editCard, role, true);
       }
+    }
+  }
+
+  renderProblemsTagFilterBar(headerEl, activeFilterEntries = []) {
+    const bar = document.createElement('div');
+    bar.className = 'lmm-prob-tag-filter-bar';
+
+    if (activeFilterEntries.length > 0) {
+      const chipsRow = document.createElement('div');
+      chipsRow.className = 'lmm-prob-tag-filter-chips';
+
+      activeFilterEntries.forEach(({ tag, fromNode }) => {
+        const chip = document.createElement('span');
+        chip.className = 'lmm-tag-pill is-filter-chip';
+        const lbl = document.createElement('span');
+        renderInlineRichLabel(lbl, `#${tag}`);
+        const removeBtn = document.createElement('span');
+        removeBtn.textContent = '×';
+        removeBtn.style.cursor = 'pointer';
+        removeBtn.title = `Remove #${tag} filter`;
+        removeBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          if (fromNode) {
+            this.problemsFilterNodeId = null;
+            this.renderAll();
+          } else {
+            const targetLow = stripMarkup(tag).trim().toLowerCase();
+            this.problemsFilterTags = (this.problemsFilterTags || []).filter(
+              (t) => stripMarkup(String(t)).trim().toLowerCase() !== targetLow
+            );
+            this.renderProblemsPane();
+          }
+        });
+        chip.append(lbl, removeBtn);
+        chipsRow.appendChild(chip);
+      });
+
+      if (activeFilterEntries.length >= 2) {
+        const isAnd = this.problemsTagFilterMode === 'and';
+        const modeBtn = document.createElement('button');
+        modeBtn.type = 'button';
+        modeBtn.className = 'lmm-prob-filter-mode-btn' + (isAnd ? ' is-and' : '');
+        modeBtn.textContent = isAnd ? 'ALL (AND)' : 'ANY (OR)';
+        modeBtn.title = isAnd
+          ? 'Showing problems matching ALL selected tags — click to switch to ANY (OR)'
+          : 'Showing problems matching ANY selected tag — click to switch to ALL (AND)';
+        modeBtn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          this.problemsTagFilterMode = isAnd ? 'or' : 'and';
+          this.renderProblemsPane();
+        });
+        chipsRow.appendChild(modeBtn);
+      }
+
+      bar.appendChild(chipsRow);
+    }
+
+    const inpWrap = document.createElement('div');
+    inpWrap.className = 'lmm-qp-tag-input-wrap';
+
+    const filterInp = document.createElement('input');
+    filterInp.type = 'text';
+    filterInp.className = 'lmm-search-input';
+    filterInp.placeholder = activeFilterEntries.length > 0 ? 'Add another tag to filter...' : 'Filter by tag...';
+
+    const acEl = document.createElement('div');
+    acEl.className = 'lmm-qp-tag-ac';
+    acEl.style.display = 'none';
+
+    const tagIndex = this.buildProblemTagIndex();
+    const activeLowSet = new Set(activeFilterEntries.map((e) => e.tag.toLowerCase()));
+
+    let candMatches = [];
+    let candActiveIdx = 0;
+
+    const buildFilterCandidates = (query) => {
+      const q = (query || '').trim().toLowerCase();
+      const candMap = new Map();
+      const addCand = (name, count = 0) => {
+        const clean = stripMarkup(String(name || '')).trim();
+        const low = clean.toLowerCase();
+        if (!clean || activeLowSet.has(low) || isDefaultPlaceholderTitle(clean)) return;
+        if (q && !low.includes(q)) return;
+        const prev = candMap.get(low);
+        if (!prev) {
+          candMap.set(low, { name: clean, count });
+        } else if (count > prev.count) {
+          prev.count = count;
+          prev.name = clean;
+        }
+      };
+
+      tagIndex.forEach((bucket) => {
+        if (bucket && bucket.length > 0) {
+          addCand(bucket[0].rawTag, bucket.length);
+        }
+      });
+      this.getAllMindmapTags().forEach((t) => addCand(t, 0));
+      Object.values(this.doc.nodes || {}).forEach((n) => addCand(n.title, 0));
+
+      return Array.from(candMap.values())
+        .sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name))
+        .slice(0, 12);
+    };
+
+    const renderFilterDropdown = (showWhenEmpty = false) => {
+      const q = filterInp.value.trim();
+      if (!q && !showWhenEmpty) {
+        candMatches = [];
+        acEl.style.display = 'none';
+        return;
+      }
+      candMatches = buildFilterCandidates(q);
+      if (candMatches.length === 0) {
+        acEl.style.display = 'none';
+        return;
+      }
+      if (candActiveIdx >= candMatches.length) candActiveIdx = 0;
+      acEl.innerHTML = '';
+      acEl.style.display = 'flex';
+      let activeBtn = null;
+
+      candMatches.forEach((cand, idx) => {
+        const item = document.createElement('button');
+        item.type = 'button';
+        item.className = 'lmm-qp-tag-ac-item' + (idx === candActiveIdx ? ' is-active' : '');
+        if (idx === candActiveIdx) activeBtn = item;
+        const labelSpan = document.createElement('span');
+        labelSpan.className = 'lmm-qp-tag-ac-label';
+        renderInlineRichLabel(labelSpan, cand.name);
+        item.appendChild(labelSpan);
+        if (cand.count > 0) {
+          const cntSpan = document.createElement('span');
+          cntSpan.className = 'lmm-qp-tag-ac-count';
+          cntSpan.textContent = `${cand.count}`;
+          item.appendChild(cntSpan);
+        }
+        item.addEventListener('mousedown', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          commitFilterTag(cand.name);
+        });
+        acEl.appendChild(item);
+      });
+
+      if (activeBtn && typeof activeBtn.scrollIntoView === 'function') {
+        activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+      }
+    };
+
+    const commitFilterTag = (rawTag) => {
+      const clean = stripMarkup(String(rawTag || '')).trim();
+      const low = clean.toLowerCase();
+      if (!clean || activeLowSet.has(low)) return;
+      if (!Array.isArray(this.problemsFilterTags)) this.problemsFilterTags = [];
+      this.problemsFilterTags.push(clean);
+      this.problemsTagFilterOpen = true;
+      this._pendingFocusTagFilterInput = true;
+      this.renderProblemsPane();
+    };
+
+    filterInp.addEventListener('focus', () => {
+      candActiveIdx = 0;
+      renderFilterDropdown(true);
+    });
+    filterInp.addEventListener('input', () => {
+      candActiveIdx = 0;
+      renderFilterDropdown(true);
+    });
+    filterInp.addEventListener('keydown', (ev) => {
+      const acOpen = acEl.style.display !== 'none' && candMatches.length > 0;
+      if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && (ev.key === 'ArrowDown' || (ev.key === 'ArrowRight' && filterInp.value === '')) && acOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        candActiveIdx = (candActiveIdx + 1) % candMatches.length;
+        renderFilterDropdown(true);
+        return;
+      }
+      if (!ev.metaKey && !ev.ctrlKey && !ev.altKey && (ev.key === 'ArrowUp' || (ev.key === 'ArrowLeft' && filterInp.value === '')) && acOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        candActiveIdx = (candActiveIdx - 1 + candMatches.length) % candMatches.length;
+        renderFilterDropdown(true);
+        return;
+      }
+      if (ev.key === 'Tab' && acOpen) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        commitFilterTag(candMatches[candActiveIdx].name);
+        return;
+      }
+      if (ev.key === 'Enter' && !ev.metaKey && !ev.ctrlKey && !ev.shiftKey) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (acOpen && candMatches[candActiveIdx]) {
+          commitFilterTag(candMatches[candActiveIdx].name);
+        } else if (filterInp.value.trim()) {
+          commitFilterTag(filterInp.value);
+        }
+        return;
+      }
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (acOpen) {
+          acEl.style.display = 'none';
+        } else {
+          this.problemsTagFilterOpen = false;
+          this.renderProblemsPane();
+        }
+      }
+    });
+    filterInp.addEventListener('blur', () => {
+      setTimeout(() => {
+        acEl.style.display = 'none';
+      }, 140);
+    });
+
+    inpWrap.append(filterInp, acEl);
+    bar.appendChild(inpWrap);
+    headerEl.appendChild(bar);
+
+    if (this._pendingFocusTagFilterInput) {
+      this._pendingFocusTagFilterInput = false;
+      requestAnimationFrame(() => {
+        if (filterInp.isConnected) filterInp.focus({ preventScroll: true });
+      });
     }
   }
 
@@ -13722,7 +14156,7 @@ class LogicMindMapView extends TextFileView {
             const countEl = this.problemsPaneEl.querySelector('.lmm-panel-count');
             if (countEl) {
               const totalAfter = (this.doc.problems || []).length;
-              const isFilt = Boolean(this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]);
+              const isFilt = this.getActiveProblemFilterTags().length > 0;
               countEl.textContent = isFilt ? `(${visAfter.length}/${totalAfter})` : `(${totalAfter})`;
             }
             this.problemsPaneEl.querySelectorAll('.lmm-accordion-card[data-problem-id]').forEach((el) => {
@@ -14602,10 +15036,34 @@ class LogicMindMapView extends TextFileView {
         tagsBar.className = 'lmm-problem-tags-bar';
         (prob.tags || []).forEach((t) => {
           const pill = document.createElement('span');
-          pill.className = 'lmm-tag-pill';
+          pill.className = 'lmm-tag-pill is-clickable';
+          pill.title = `Click to filter by #${stripMarkup(String(t || '')).trim()}`;
           const tagTextSpan = document.createElement('span');
           renderInlineRichLabel(tagTextSpan, `#${t}`);
           pill.appendChild(tagTextSpan);
+          pill.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            const clean = stripMarkup(String(t || '')).trim();
+            const low = clean.toLowerCase();
+            if (!clean) return;
+            if (!Array.isArray(this.problemsFilterTags)) this.problemsFilterTags = [];
+            const nodeTitleLow =
+              this.problemsFilterNodeId && this.doc.nodes && this.doc.nodes[this.problemsFilterNodeId]
+                ? stripMarkup(this.doc.nodes[this.problemsFilterNodeId].title).trim().toLowerCase()
+                : '';
+            const existsInExtra = this.problemsFilterTags.some(
+              (x) => stripMarkup(String(x)).trim().toLowerCase() === low
+            );
+            if (existsInExtra) {
+              this.problemsFilterTags = this.problemsFilterTags.filter(
+                (x) => stripMarkup(String(x)).trim().toLowerCase() !== low
+              );
+            } else if (low !== nodeTitleLow) {
+              this.problemsFilterTags.push(clean);
+            }
+            this.problemsTagFilterOpen = true;
+            this.renderProblemsPane();
+          });
           tagsBar.appendChild(pill);
         });
         body.appendChild(tagsBar);
@@ -15046,7 +15504,7 @@ class LogicMindMapView extends TextFileView {
     if (!oldProbName || !newProbName || oldProbName === newProbName) return;
     const escaped = oldProbName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`\\[\\[prob:${escaped}\\]\\]`, 'g');
-    const rep = (str) => (str || '').replace(re, `[[prob:${newProbName}]]`);
+    const rep = (str) => (str || '').replace(re, () => `[[prob:${newProbName}]]`);
 
     Object.values(this.doc.nodes || {}).forEach((n) => {
       n.globalDef = rep(n.globalDef);
@@ -15253,8 +15711,10 @@ class LogicMindMapView extends TextFileView {
     this.selectedProblemId = targetProb.id;
     this.focusedProblemId = targetProb.id;
     this.problemsListKeyboardActive = true;
-    if (this.problemsFilterNodeId && !this.getVisibleProblemsList().some((p) => p.id === targetProb.id)) {
+    if (this.getActiveProblemFilterTags().length > 0 && !this.getVisibleProblemsList().some((p) => p.id === targetProb.id)) {
       this.problemsFilterNodeId = null;
+      this.problemsFilterTags = [];
+      this.problemsTagFilterOpen = false;
     }
 
     if (fromProblemId && fromProblemId !== targetProb.id) {
@@ -18806,7 +19266,7 @@ class LogicMindMapPlugin extends Plugin {
               if (oldLocalName && oldLocalName !== newRawName) {
                 const esc = oldLocalName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
                 const reProb = new RegExp(`\\[\\[prob:${esc}\\]\\]`, 'g');
-                const repProb = (str) => (str || '').replace(reProb, `[[prob:${newRawName}]]`);
+                const repProb = (str) => (str || '').replace(reProb, () => `[[prob:${newRawName}]]`);
                 Object.values(doc.nodes || {}).forEach((n) => {
                   n.globalDef = repProb(n.globalDef);
                   n.globalNotes = repProb(n.globalNotes);
